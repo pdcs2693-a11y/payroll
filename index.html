@@ -1562,6 +1562,7 @@ function sidebarItems(){
     {id:'left_staff',i:'ti-logout',l:'Left Staff'},
     {s:'APPROVAL & RELEASE'},
     {id:'approve_release',i:'ti-shield-check',l:'Approve & Release'},
+    {id:'pending_salaries',i:'ti-hourglass-low',l:'Pending Salaries'},
     {id:'all_slips',i:'ti-checkbox',l:'Confirmation'},
   ];
   // ADMIN: sections limited by the account's granted privileges (super-admin sees all).
@@ -1572,7 +1573,7 @@ function sidebarItems(){
     if(secs.length) items.push({s:'ADMINISTRATION'}, ...secs);
     items.push({s:'LEFT STAFF'},{id:'left_staff',i:'ti-logout',l:'Left Staff'});
     if(canView('all_slips')) items.push({s:'RELEASE'}, {id:'all_slips',i:'ti-checkbox',l:'Salary Release Confirmation'});
-    if(isSuperAdmin(APP.user)||canView('data_archive')) items.push({s:'SUPER ADMIN'}, {id:'data_archive',i:'ti-database-cog',l:'Data Archive'});
+    if(isSuperAdmin(APP.user)||canView('data_archive')) items.push({s:'SUPER ADMIN'}, {id:'pending_salaries',i:'ti-hourglass-low',l:'Pending Salaries'}, {id:'data_archive',i:'ti-database-cog',l:'Data Archive'});
     if(isSuperAdmin(APP.user)) items.push({id:'attendance_ack',i:'ti-clipboard-check',l:'Attendance Acknowledgment'});
     return items;
   }
@@ -1623,6 +1624,7 @@ function renderPage(){
   if(t==='approvals')     return pgApprovals();
   if(t==='release')       return pgRelease();
   if(t==='approve_release')return pgApproveRelease();
+  if(t==='pending_salaries')return pgPendingSalaries();
   if(t==='all_slips')     return pgAllSlips();
   if(t==='my_home')       return pgMyHome();
   if(t==='my_slip')       return pgMySlip();
@@ -1646,14 +1648,15 @@ function latestSheetMonth(){
 }
 function pgDashboard(){
   const m=latestSheetMonth()||APP.month,r=APP.user.role;
-  const staff=getStaffOnly();
+  const staff=staffInMonth(m);
   const temps=DB.monthly_additions?.[m]||[];
   const ap=apStatus(m);
-  const relCount=staff.filter(s=>staffReleased(m,s.id)).length;
-  const released=staff.length>0&&relCount===staff.length;
   const hasAtt=Object.keys(DB.attendance[m]||{}).length>0;
   const hasSheet=Object.keys(DB.salary_sheets[m]||{}).length>0;
-  const allStaff=m=>{const s=getStaffOnly(),t=DB.monthly_additions?.[m]||[];return s.concat(t);};
+  const allStaff=m=>{const s=staffInMonth(m),t=DB.monthly_additions?.[m]||[];return s.concat(t);};
+  const relCount=allStaff(m).filter(s=>staffReleased(m,s.id)).length;
+  const totalStaffCount=allStaff(m).length;
+  const released=totalStaffCount>0&&relCount===totalStaffCount;
   const payroll=allStaff(m).reduce((a,s)=>{const sl=calcSlip(s.id,m);return a+(sl?sl.net:0);},0);
   return `
   ${(()=>{
@@ -1694,13 +1697,13 @@ function pgDashboard(){
         ${card('clipboard-check','Attendance', hasAtt?'done':'active', hasAtt?'Recorded':'Pending', hasAtt?'Complete':'Awaiting entry')}
         ${card('calculator','Salary Sheet', hasSheet?'done':(hasAtt?'active':'pending'), hasSheet?'Generated':'Pending', hasSheet?'Complete':'Not generated')}
         ${card('shield-check','Approvals', ap.full?'done':(ap.count>0?'active':'pending'), ap.count+'/'+APPROVER_LIST.length, ap.full?'All approved':(ap.count>0?'In progress':'Pending'))}
-        ${card('cash','Released', released?'done':(relCount>0?'active':'pending'), relCount+'/'+staff.length, released?'All released':(relCount>0?'Partly released':'Not released'))}
+        ${card('cash','Released', released?'done':(relCount>0?'active':'pending'), relCount+'/'+totalStaffCount, released?'All released':(relCount>0?'Partly released':'Not released'))}
       </div>
     </div>`;
   })()}
   ${(r==='director'||r==='admin')?(()=>{
     let byDir=0, byAdm=0;
-    staff.forEach(s=>{
+    allStaff(m).forEach(s=>{
       if(!staffReleased(m,s.id)) return;
       byDir+=issuedBy(m,s.id,'Director'); // sums only the Director's segments
       byAdm+=issuedBy(m,s.id,'Admin');    // sums only the Admin's segments
@@ -2227,6 +2230,8 @@ function adminDelegateCard(){
     const released=staffReleased(m,s.id);
     const rm=released?releaseRemaining(m,s.id):0;
     const delegated=!!dmap[s.id];
+    const dirAmt=issuedBy(m,s.id,'Director');
+    const admAmt=issuedBy(m,s.id,'Admin');
     let action;
     if(!released){
       action=`<button class="btn bou bsm" onclick="openModal('slip_detail','${s.id}|${m}')"><i class="ti ti-list-details"></i> Details</button> <button class="btn bgr bsm" onclick="releaseStaff('${m}','${s.id}')"><i class="ti ti-send"></i> Release</button> <button class="btn bou bsm" onclick="openPartialRelease('${m}','${s.id}')" title="Release part of the salary now"><i class="ti ti-coins"></i> Partial</button>`;
@@ -2236,10 +2241,12 @@ function adminDelegateCard(){
       action=`<span class="badge bg"><i class="ti ti-check"></i> Released</span> <button class="btn bou bsm" onclick="undoReleaseAdmin('${m}','${s.id}')" title="Undo release"><i class="ti ti-arrow-back-up"></i></button>${rm>0?` <span class="badge by" title="Salary revised — ask the Director to delegate the top-up"><i class="ti ti-alert-triangle"></i> Rs${rm.toLocaleString()} pending</span>`:''}`;
     }
     return `<tr>
-    <td style="white-space:nowrap">${s.name}</td>
+    <td style="white-space:nowrap;font-weight:600">${s.name}</td>
     <td><span class="sec-${s.section.toLowerCase()}">${s.section[0]}</span></td>
-    <td style="color:var(--text3)">${s.designation}</td>
-    <td style="color:#34d399;font-weight:700">${sl?'Rs'+sl.net.toLocaleString():'—'}</td>
+    <td style="color:var(--text3)">${s.designation||'One-time'}</td>
+    <td style="color:var(--text);font-weight:600">${sl?'Rs'+sl.net.toLocaleString():'—'}</td>
+    <td style="color:#34d399;font-weight:600">${dirAmt>0?'Rs'+dirAmt.toLocaleString():'—'}</td>
+    <td style="color:#60a5fa;font-weight:600">${admAmt>0?'Rs'+admAmt.toLocaleString():'—'}</td>
     <td style="white-space:nowrap">${action}</td>
   </tr>`;};
   return `<div class="card" style="border-color:#3b82f655">
@@ -2247,7 +2254,7 @@ function adminDelegateCard(){
       <span class="badge ${pending.length?'by':'bg'}" style="margin-left:auto">${pending.length} pending</span>
     </div>
     <div class="alert ai" style="font-size:11px;margin-bottom:10px"><i class="ti ti-info-circle"></i> The Director asked you to release these salaries. Releasing here updates the status on the Director's side instantly.</div>
-    <div style="overflow-x:auto"><table style="min-width:480px"><thead><tr><th>Name</th><th>Sec</th><th>Designation</th><th>Net Pay</th><th></th></tr></thead><tbody>
+    <div style="overflow-x:auto"><table style="min-width:620px"><thead><tr><th>Name</th><th>Sec</th><th>Designation</th><th>Net Pay</th><th style="color:#34d399">Dir Paid</th><th style="color:#60a5fa">Adm Paid</th><th>Status / Action</th></tr></thead><tbody>
     ${pending.map(s=>row(s)).join('')}
     ${doneByAdmin.map(s=>row(s)).join('')}
     </tbody></table></div>
@@ -2475,9 +2482,11 @@ function pgApproveRelease(){
   }
   const ap=apStatus(m);
   const staff=staffInMonth(m);
+  const temps=DB.monthly_additions?.[m]||[];
+  const allStaff=staff.concat(temps);
   const relMap=DB.staff_releases[m]||{};
-  const relCount=staff.filter(s=>relMap[s.id]).length;
-  const approvedUnreleased=staff.filter(s=>{const a=staffApproval(m,s.id);return a&&a.status==='approved'&&!relMap[s.id];}).length;
+  const relCount=allStaff.filter(s=>relMap[s.id]).length;
+  const approvedUnreleased=allStaff.filter(s=>{const a=staffApproval(m,s.id);return a&&a.status==='approved'&&!relMap[s.id];}).length;
 
   // Per-person status + remarks + release control
   const isLastMonth = s => hasLeft(s) && s.left_month === m;
@@ -2507,10 +2516,12 @@ function pgApproveRelease(){
                 : `<button class="btn bou bsm" onclick="delegateRelease('${m}','${s.id}')" title="Let Admin release the remaining"><i class="ti ti-user-share"></i> Delegate</button>`}`;
             }
             const dirAmt=issuedBy(m,s.id,'Director'), admAmt=issuedBy(m,s.id,'Admin');
-            const mixed=dirAmt>0&&admAmt>0;
-            const relLabel=mixed?'Released (split)':('Released'+(by==='Admin'?' by Admin':''));
-            const relTitle=mixed?`Director: Rs${dirAmt.toLocaleString()} · Admin: Rs${admAmt.toLocaleString()}`:'';
-            return `<span class="badge bg" title="${relTitle}"><i class="ti ti-check"></i> ${relLabel}</span>${undoBtn}${topup}`;
+            const relBadge=(dirAmt>0&&admAmt>0)
+              ? `<span class="badge bg" title="Director paid Rs${dirAmt.toLocaleString()}"><i class="ti ti-crown"></i> Dir: Rs${dirAmt.toLocaleString()}</span> <span class="badge bb" title="Admin paid Rs${admAmt.toLocaleString()}"><i class="ti ti-user-shield"></i> Adm: Rs${admAmt.toLocaleString()}</span>`
+              : (admAmt>0
+                  ? `<span class="badge bb" title="Admin paid Rs${admAmt.toLocaleString()}"><i class="ti ti-user-shield"></i> Adm: Rs${admAmt.toLocaleString()}</span>`
+                  : `<span class="badge bg" title="Director paid Rs${dirAmt.toLocaleString()}"><i class="ti ti-check"></i> Dir: Rs${dirAmt.toLocaleString()}</span>`);
+            return `${relBadge}${undoBtn}${topup}`;
           })()
         : `<button class="btn ${disp?'brd':'bgr'} bsm" style="${cond?'background:#d97706;color:#fff':''}" onclick="releaseStaff('${m}','${s.id}')"><i class="ti ti-send"></i> Release</button>
            <button class="btn bou bsm" onclick="openPartialRelease('${m}','${s.id}')" title="Release part of the salary now"><i class="ti ti-coins"></i> Partial</button>
@@ -2582,7 +2593,7 @@ function pgApproveRelease(){
 
   <div class="card">
     <div class="ct"><i class="ti ti-calculator"></i> Salary Sheet — ${m}
-      <span class="badge ${relCount===staff.length&&staff.length?'bg':'by'}" style="margin-left:auto">${relCount}/${staff.length} released</span>
+      <span class="badge ${relCount===allStaff.length&&allStaff.length?'bg':'by'}" style="margin-left:auto">${relCount}/${allStaff.length} released</span>
     </div>
     ${staff.length?salaryTableHTML(staff,m,{compact:true,actionHeader:'Status / Release',actionCell:dirActionCell,rowStyle:(s)=>{const t=rowTint(m,s);return t+(hasLeft(s)?(t?';':'')+'opacity:.7':'');}}):'<p class="tm">No staff records.</p>'}
     ${staff.length?`<div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px">
@@ -3086,8 +3097,110 @@ function monthsInYear(y){ return allDataMonths().filter(m=>m.startsWith(y+'-')).
 function staffIssued(m,sid){ return !!((DB.salary_sheets[m]||{})[sid]); }
 // A staff member's salary for a month is "ready" to show once the admin has generated
 // the sheet OR the salary has been released — never a phantom/un-processed month.
-function salaryReady(sid, m){
-  return staffIssued(m,sid) || staffReleased(m,sid);
+function pendingSalariesCard(month){
+  const m = month || APP.month;
+  const reg = staffInMonth(m);
+  const temps = DB.monthly_additions?.[m] || [];
+  const all = reg.concat(temps);
+
+  const pendingItems = all.map(s => {
+    const sl = calcSlip(s.id, m);
+    if (!sl || sl.net <= 0) return null;
+    const isRel = staffReleased(m, s.id);
+    const relAmt = isRel ? releasedAmount(m, s.id) : 0;
+    const remAmt = isRel ? Math.max(0, sl.net - relAmt) : sl.net;
+    if (remAmt <= 0) return null;
+    const isTemp = !DB.staff_users.some(u => u.id === s.id && u.role === 'staff');
+    const app = staffApproval(m, s.id);
+    const dirPaid = issuedBy(m, s.id, 'Director');
+    const admPaid = issuedBy(m, s.id, 'Admin');
+    return {
+      id: s.id,
+      name: s.name,
+      section: s.section,
+      isTemp,
+      designation: isTemp ? (s.remarks || 'One-time') : s.designation,
+      net: sl.net,
+      released: relAmt,
+      dirPaid,
+      admPaid,
+      pending: remAmt,
+      isPartial: isRel && remAmt > 0,
+      approval: app ? app.status : 'pending',
+      appRemarks: app ? app.remarks : '',
+      delegated: !!(DB.release_delegations[m] || {})[s.id],
+      by: (DB.release_by[m] || {})[s.id]
+    };
+  }).filter(Boolean);
+
+  const regPending = pendingItems.filter(i => !i.isTemp);
+  const tempPending = pendingItems.filter(i => i.isTemp);
+  const totalPendingAmt = pendingItems.reduce((a, i) => a + i.pending, 0);
+  const regPendingAmt = regPending.reduce((a, i) => a + i.pending, 0);
+  const tempPendingAmt = tempPending.reduce((a, i) => a + i.pending, 0);
+
+  return `<div class="card">
+    <div class="ct"><i class="ti ti-hourglass-low" style="color:#fb923c"></i> Pending Salaries Overview — ${m}
+      <span class="badge ${pendingItems.length===0?'bg':'by'}" style="margin-left:auto">${pendingItems.length} pending (${tempPending.length} temporary, ${regPending.length} regular)</span>
+    </div>
+    
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));gap:10px;margin-bottom:14px">
+      <div class="stat" style="padding:10px 12px;background:var(--surface2)">
+        <div class="stat-ico" style="width:36px;height:36px;font-size:16px;background:#fb923c22;color:#fb923c"><i class="ti ti-clock"></i></div>
+        <div style="min-width:0;flex:1"><div class="sv" style="font-size:16px;color:#fb923c">Rs${totalPendingAmt.toLocaleString()}</div><div class="sl" style="font-size:10px">Total Pending</div></div>
+      </div>
+      <div class="stat" style="padding:10px 12px;background:var(--surface2)">
+        <div class="stat-ico" style="width:36px;height:36px;font-size:16px;background:#60a5fa22;color:#60a5fa"><i class="ti ti-users"></i></div>
+        <div style="min-width:0;flex:1"><div class="sv" style="font-size:16px;color:#60a5fa">Rs${regPendingAmt.toLocaleString()}</div><div class="sl" style="font-size:10px">Regular (${regPending.length})</div></div>
+      </div>
+      <div class="stat" style="padding:10px 12px;background:var(--surface2)">
+        <div class="stat-ico" style="width:36px;height:36px;font-size:16px;background:#a78bfa22;color:#a78bfa"><i class="ti ti-user-plus"></i></div>
+        <div style="min-width:0;flex:1"><div class="sv" style="font-size:16px;color:#a78bfa">Rs${tempPendingAmt.toLocaleString()}</div><div class="sl" style="font-size:10px">Temporary (${tempPending.length})</div></div>
+      </div>
+    </div>
+
+    ${pendingItems.length === 0
+      ? `<div class="alert as" style="margin-bottom:0"><i class="ti ti-circle-check"></i> All salaries (regular and temporary staff) for <b>${fmtMonthLabel(m)}</b> are fully released!</div>`
+      : `${searchBox('pend-row', 'Search pending staff by name…')}
+      <div style="overflow-x:auto">
+      <table style="min-width:760px"><thead><tr>
+        <th>#</th><th>Staff Name</th><th>Type</th><th>Sec</th><th>Desig.</th><th>Net Pay</th><th style="color:#34d399">Dir Paid</th><th style="color:#60a5fa">Adm Paid</th><th>Released</th><th>Pending</th><th>Status</th>
+      </tr></thead><tbody>
+      ${pendingItems.map((item, idx) => {
+        const typeBadge = item.isTemp
+          ? `<span class="badge bpu" style="font-size:9px"><i class="ti ti-user-plus"></i> Temporary</span>`
+          : `<span class="badge bs" style="font-size:9px"><i class="ti ti-user"></i> Regular</span>`;
+        const statusBadge = item.isPartial
+          ? `<span class="badge by" style="font-size:9px" title="Partial release — Rs${item.released.toLocaleString()} of Rs${item.net.toLocaleString()} paid"><i class="ti ti-alert-triangle"></i> Partial</span>`
+          : `<span class="badge bx" style="font-size:9px"><i class="ti ti-clock"></i> Not released</span>`;
+        return `<tr class="pend-row" data-search="${ds(item.name + ' ' + item.section + ' ' + (item.isTemp ? 'temporary' : 'regular'))}">
+          <td style="color:var(--text4)">${idx + 1}</td>
+          <td style="white-space:nowrap;font-weight:600">${item.name}</td>
+          <td>${typeBadge}</td>
+          <td><span class="sec-${item.section.toLowerCase()}">${item.section[0]}</span></td>
+          <td style="color:var(--text3)">${item.designation}</td>
+          <td style="font-weight:600">Rs${item.net.toLocaleString()}</td>
+          <td style="color:#34d399;font-weight:600">${item.dirPaid > 0 ? 'Rs' + item.dirPaid.toLocaleString() : '—'}</td>
+          <td style="color:#60a5fa;font-weight:600">${item.admPaid > 0 ? 'Rs' + item.admPaid.toLocaleString() : '—'}</td>
+          <td style="color:${item.released > 0 ? '#34d399' : 'var(--text3)'}">${item.released > 0 ? 'Rs' + item.released.toLocaleString() : '—'}</td>
+          <td style="color:#fb923c;font-weight:700">Rs${item.pending.toLocaleString()}</td>
+          <td>${statusBadge}</td>
+        </tr>`;
+      }).join('')}
+      </tbody></table></div>`
+    }
+  </div>`;
+}
+
+function pgPendingSalaries(){
+  const m=APP.month;
+  return `<div class="card">
+    <div class="ct"><i class="ti ti-hourglass-low"></i> Pending Salaries (Super Admin View)
+      ${monthPicker(m,{nav:true,max:lastSheetMonth(),style:'width:160px;margin-left:auto'})}
+    </div>
+    <div class="alert ai"><i class="ti ti-info-circle"></i> Complete list of all unreleased and partially released salaries across both regular and temporary staff for <b>${fmtMonthLabel(m)}</b>.</div>
+  </div>
+  ${pendingSalariesCard(m)}`;
 }
 // Latest month in this staff member's SALARY record — a generated sheet or a release.
 // Everything the staff sees (salary AND attendance) is keyed off this, so the dashboard
@@ -4773,7 +4886,8 @@ async function undelegateRelease(m,sid){
   await saveField('release_delegations');R();
 }
 async function unreleaseAll(m){
-  const list=getStaffOnly().filter(s=>staffReleased(m,s.id));
+  const allS=staffInMonth(m).concat((DB.monthly_additions||{})[m]||[]);
+  const list=allS.filter(s=>staffReleased(m,s.id));
   if(!list.length) return;
   if(!await confirmDialog('Undo the salary release for all '+list.length+' released staff this month?')) return;
   if(DB.staff_releases[m]) list.forEach(s=>{delete DB.staff_releases[m][s.id];});
@@ -4783,7 +4897,8 @@ async function unreleaseAll(m){
   await saveField('staff_releases');await saveField('receipts');R();
 }
 async function releaseAllApproved(m){
-  const list=getStaffOnly().filter(s=>{const a=staffApproval(m,s.id);return a&&a.status==='approved'&&!staffReleased(m,s.id);});
+  const allS=staffInMonth(m).concat((DB.monthly_additions||{})[m]||[]);
+  const list=allS.filter(s=>{const a=staffApproval(m,s.id);return a&&a.status==='approved'&&!staffReleased(m,s.id);});
   if(!list.length) return;
   if(!await confirmDialog('Release salary for all '+list.length+' approved staff?')) return;
   if(!DB.staff_releases[m]) DB.staff_releases[m]={};
