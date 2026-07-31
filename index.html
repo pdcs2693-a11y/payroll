@@ -1679,10 +1679,14 @@ function pgDashboard(){
   ${(()=>{
     const done=(hasAtt?1:0)+(hasSheet?1:0)+(ap.full?1:0)+(released?1:0);
     const pct=Math.round(done/4*100);
-    const card=(icon,label,state,val,status)=>{
+    const card=(icon,label,state,val,status,onClick,helpText)=>{
       const c=state==='done'?'#10b981':state==='active'?'#3b82f6':'var(--text4)';
-      return `<div class="pipe-card" style="border-color:${c}55">
-        <div class="pc-ico" style="background:${c}22;color:${c}"><i class="ti ti-${icon}"></i></div>
+      const clickable=!!onClick;
+      return `<div class="pipe-card"${clickable?` onclick="${onClick}" style="border-color:${c}55;cursor:pointer" title="${helpText||'Click to view breakdown'}"`: `style="border-color:${c}55"`}>
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+          <div class="pc-ico" style="background:${c}22;color:${c};margin-bottom:0"><i class="ti ti-${icon}"></i></div>
+          ${clickable?`<span class="badge bou" style="font-size:9px;padding:2px 6px;cursor:pointer"><i class="ti ti-info-circle"></i> Info</span>`:''}
+        </div>
         <div class="pc-label">${label}</div>
         <div class="pc-val" style="color:${state==='pending'?'var(--text4)':'var(--text)'}">${val}</div>
         <div class="pc-status" style="background:${c}1f;color:${c}"><i class="ti ti-${state==='done'?'circle-check':state==='active'?'progress':'clock'}" style="font-size:11px"></i> ${status}</div>
@@ -1696,8 +1700,8 @@ function pgDashboard(){
       <div class="pipe">
         ${card('clipboard-check','Attendance', hasAtt?'done':'active', hasAtt?'Recorded':'Pending', hasAtt?'Complete':'Awaiting entry')}
         ${card('calculator','Salary Sheet', hasSheet?'done':(hasAtt?'active':'pending'), hasSheet?'Generated':'Pending', hasSheet?'Complete':'Not generated')}
-        ${card('shield-check','Approvals', ap.full?'done':(ap.count>0?'active':'pending'), ap.count+'/'+APPROVER_LIST.length, ap.full?'All approved':(ap.count>0?'In progress':'Pending'))}
-        ${card('cash','Released', released?'done':(relCount>0?'active':'pending'), relCount+'/'+totalStaffCount, released?'All released':(relCount>0?'Partly released':'Not released'))}
+        ${card('shield-check','Approvals', ap.full?'done':(ap.count>0?'active':'pending'), ap.count+'/'+APPROVER_LIST.length, ap.full?'All approved':(ap.count>0?'In progress':'Pending'), `openModal('pipe_approvals','${m}')`, 'Click to see who approved and whose approval is pending')}
+        ${card('cash','Released', released?'done':(relCount>0?'active':'pending'), relCount+'/'+totalStaffCount, released?'All released':(relCount>0?'Partly released':'Not released'), `openModal('pipe_released','${m}')`, 'Click to see release breakdown')}
       </div>
     </div>`;
   })()}
@@ -3609,6 +3613,134 @@ async function confirmDeleteNow(){
 function renderModal(){
   const{type,data}=APP.modal;
   let c='';
+
+  if(type==='pipe_approvals'){
+    const m=data||APP.month;
+    const all=staffInMonth(m).concat((DB.monthly_additions||{})[m]||[]);
+    const slots=APPROVER_LIST;
+    const slotStats=slots.map(apr=>{
+      const assigned=approverStaff(apr.key);
+      const sstaff=slotStaff(apr.key, m);
+      const approved=sstaff.filter(s=>{const a=staffApprovalBy(m,s.id,apr.key);return a&&a.status==='approved';}).length;
+      const pending=sstaff.filter(s=>!staffApprovalBy(m,s.id,apr.key)).length;
+      const complete=slotComplete(m,apr.key);
+      return {
+        key: apr.key,
+        label: apr.label,
+        assignedName: assigned ? assigned.name : 'Unassigned',
+        sections: apr.sections||[],
+        approved,
+        pending,
+        total: sstaff.length,
+        complete
+      };
+    });
+
+    const pendingStaff=[];
+    const approvedStaff=[];
+
+    all.forEach(s=>{
+      const cSlots=coveringSlots(s.id);
+      const pendSlots=cSlots.filter(slot=>!staffApprovalBy(m,s.id,slot.key));
+      const appSlots=cSlots.filter(slot=>{const a=staffApprovalBy(m,s.id,slot.key);return a&&a.status==='approved';});
+      if(pendSlots.length){
+        pendingStaff.push({
+          id: s.id,
+          name: s.name,
+          section: s.section,
+          pendingApprovers: pendSlots.map(x=>x.label)
+        });
+      } else {
+        approvedStaff.push({
+          id: s.id,
+          name: s.name,
+          section: s.section,
+          approvedBy: appSlots.map(x=>x.label)
+        });
+      }
+    });
+
+    c=`<div class="mt"><span style="display:flex;align-items:center;gap:8px"><i class="ti ti-shield-check" style="color:#60a5fa;font-size:20px"></i> Approval Status &amp; Breakdown — ${fmtMonthLabel(m)}</span> <button class="xbtn" onclick="closeModal()">×</button></div>
+    
+    <div style="font-size:11px;font-weight:700;color:var(--text);margin-bottom:8px;text-transform:uppercase;letter-spacing:.5px">Approver Slots</div>
+    <div class="appr-grid" style="margin-bottom:16px">
+      ${slotStats.map(st=>`<div class="appr-card" style="border-left:3px solid ${st.complete?'#34d399':'#fbbf24'}">
+        <div style="display:flex;align-items:center;gap:8px">
+          <div style="font-weight:700;color:var(--text);font-size:13px">${st.label}</div>
+          <span class="badge ${st.complete?'bg':'by'}" style="margin-left:auto;font-size:9px">${st.complete?'Complete':'In Progress'}</span>
+        </div>
+        <div class="tm" style="margin:4px 0;font-size:11px"><i class="ti ti-user"></i> ${st.assignedName} <span style="color:var(--text4)">·</span> ${st.sections.join(', ')}</div>
+        <div style="font-size:11px;color:var(--text3)">
+          <span style="color:${st.approved>0?'#34d399':'var(--text3)'}">✓ ${st.approved} approved</span> ${st.pending>0?`· <span style="color:#fbbf24">⏳ ${st.pending} pending</span>`:''} of ${st.total}
+        </div>
+      </div>`).join('')}
+    </div>
+
+    ${pendingStaff.length?`
+      <div style="font-size:11px;font-weight:700;color:#fb923c;margin-bottom:6px;text-transform:uppercase;letter-spacing:.5px">⏳ Staff Pending Approval (${pendingStaff.length})</div>
+      <div style="max-height:160px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;margin-bottom:16px">
+        <table style="width:100%"><thead><tr><th>Staff Name</th><th>Sec</th><th>Awaiting Approval From</th></tr></thead><tbody>
+        ${pendingStaff.map(s=>`<tr>
+          <td style="font-weight:600">${s.name}</td>
+          <td><span class="sec-${s.section.toLowerCase()}">${s.section[0]}</span></td>
+          <td><span class="badge by" style="font-size:9px"><i class="ti ti-clock"></i> ${s.pendingApprovers.join(', ')}</span></td>
+        </tr>`).join('')}
+        </tbody></table>
+      </div>
+    `:''}
+
+    <div style="font-size:11px;font-weight:700;color:#34d399;margin-bottom:6px;text-transform:uppercase;letter-spacing:.5px">✓ Staff Fully Approved (${approvedStaff.length})</div>
+    <div style="max-height:160px;overflow-y:auto;border:1px solid var(--border);border-radius:8px">
+      <table style="width:100%"><thead><tr><th>Staff Name</th><th>Sec</th><th>Approved By</th></tr></thead><tbody>
+      ${approvedStaff.map(s=>`<tr>
+        <td style="font-weight:600">${s.name}</td>
+        <td><span class="sec-${s.section.toLowerCase()}">${s.section[0]}</span></td>
+        <td><span class="badge bg" style="font-size:9px"><i class="ti ti-check"></i> ${s.approvedBy.join(', ') || 'All Approvers'}</span></td>
+      </tr>`).join('')}
+      </tbody></table>
+    </div>`;
+  }
+
+  if(type==='pipe_released'){
+    const m=data||APP.month;
+    const all=staffInMonth(m).concat((DB.monthly_additions||{})[m]||[]);
+    const relCount=all.filter(s=>staffReleased(m,s.id)).length;
+    const pendCount=all.length-relCount;
+
+    c=`<div class="mt"><span style="display:flex;align-items:center;gap:8px"><i class="ti ti-cash" style="color:#34d399;font-size:20px"></i> Salary Release Breakdown — ${fmtMonthLabel(m)}</span> <button class="xbtn" onclick="closeModal()">×</button></div>
+    
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px">
+      <div class="stat" style="padding:10px 12px;background:var(--surface2)">
+        <div class="stat-ico" style="width:36px;height:36px;font-size:16px;background:#05966922;color:#34d399"><i class="ti ti-circle-check"></i></div>
+        <div style="min-width:0;flex:1"><div class="sv" style="font-size:16px;color:#34d399">${relCount} / ${all.length}</div><div class="sl" style="font-size:10px">Released Staff</div></div>
+      </div>
+      <div class="stat" style="padding:10px 12px;background:var(--surface2)">
+        <div class="stat-ico" style="width:36px;height:36px;font-size:16px;background:#fb923c22;color:#fb923c"><i class="ti ti-clock"></i></div>
+        <div style="min-width:0;flex:1"><div class="sv" style="font-size:16px;color:#fb923c">${pendCount} / ${all.length}</div><div class="sl" style="font-size:10px">Pending Release</div></div>
+      </div>
+    </div>
+
+    ${searchBox('pipe-rel-row', 'Search staff by name…')}
+    <div style="max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:8px">
+      <table style="width:100%"><thead><tr><th>Staff Name</th><th>Sec</th><th>Net Pay</th><th style="color:#34d399">Dir Paid</th><th style="color:#60a5fa">Adm Paid</th><th>Status</th></tr></thead><tbody>
+      ${all.map(s=>{
+        const sl=calcSlip(s.id,m);
+        const rel=staffReleased(m,s.id);
+        const dirAmt=issuedBy(m,s.id,'Director');
+        const admAmt=issuedBy(m,s.id,'Admin');
+        const rm=rel?releaseRemaining(m,s.id):0;
+        return `<tr class="pipe-rel-row" data-search="${ds(s.name+' '+s.section)}">
+          <td style="font-weight:600">${s.name}</td>
+          <td><span class="sec-${s.section.toLowerCase()}">${s.section[0]}</span></td>
+          <td>Rs${sl?sl.net.toLocaleString():'0'}</td>
+          <td style="color:#34d399;font-weight:600">${dirAmt>0?'Rs'+dirAmt.toLocaleString():'—'}</td>
+          <td style="color:#60a5fa;font-weight:600">${admAmt>0?'Rs'+admAmt.toLocaleString():'—'}</td>
+          <td>${rel?(rm>0?'<span class="badge by" style="font-size:9px">Partial</span>':'<span class="badge bg" style="font-size:9px">Released</span>'):'<span class="badge bx" style="font-size:9px">Pending</span>'}</td>
+        </tr>`;
+      }).join('')}
+      </tbody></table>
+    </div>`;
+  }
 
   if(type==='app_confirm'){
     const x=CONFIRM_CTX||{};
