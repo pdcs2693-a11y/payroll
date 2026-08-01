@@ -784,8 +784,8 @@ function calcTotalSecurityDeducted(staffId){
 function calcSecurityForMonth(staffId, month, alreadyDeducted, target){
   const st=DB.staff_users.find(s=>s.id===staffId&&s.role==='staff');
   if(!st||!st.security) return 0;
-  // Last working month (and after) is exempt — no security is taken once a member leaves.
-  if(st.left_month && month>=st.left_month) return 0;
+  // After last working month, staff is exempt — no security is taken after a member has left.
+  if(st.left_month && month>st.left_month) return 0;
   const remaining=target-(alreadyDeducted||0);
   if(remaining<=0) return 0;
   // Compute net BEFORE security (base deductions only)
@@ -1024,7 +1024,7 @@ function calcSlip(staffId, month){
   let secCompleted=false;
   let secRemaining=0;
   let secTotal=0;
-  const secExemptLeft = st.left_month && month>=st.left_month;
+  const secExemptLeft = st.left_month && month>st.left_month;
   if(st.security && !secExemptLeft){
     const target=st.salary||0; // 1× (latest) basic salary cap
     if(!(st.security_pct>0)){
