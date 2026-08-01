@@ -1,0 +1,54 @@
+# Payroll Management System — Memory & Documentation
+
+## Repository & Project Overview
+- **Single-File SPA Architecture**: Entire application logic, styles, HTML structure, state management, and Firebase handlers are contained in `index.html`.
+- **Database Root**: Firebase Realtime Database path `FB_ROOT = 'pdcs'`.
+- **Authentication Credentials**:
+  - Super Admin: `superadmin` / `superadmin@pdcs`
+  - Staff Accounts: Defined in `DB.staff_users` with production credentials stored in Firebase (e.g., `maria131` / `alionline`).
+
+---
+
+## Core Data Structures (`DB`)
+- `DB.staff_users`: Array of staff records (`{id, username, password, name, section, designation, salary, security, security_pct, security_paid, left_month, join_month, ...}`).
+- `DB.attendance`: Month-keyed object `{ [month]: { [staffId]: { days, t_late, absent, hl, casual_leave, annual_leave, sick_leave } } }`.
+- `DB.salary_sheets`: Month-keyed object `{ [month]: { [staffId]: true/slipData } }`.
+- `DB.staff_approvals`: Month & staff-keyed object `{ [month]: { [staffId]: { [slotKey]: { status, remarks, by, date } } } }`.
+- `DB.approvals`: Month & slot-keyed object `{ [month]: { [slotKey]: dateOrOverrideString } }`.
+- `DB.approver_map`: Slot assignment mapping `{ [slotKey]: staffId }`.
+- `DB.approver_config`: Admin-configured approver slots `[{ key, label, sections: [] }]`.
+
+---
+
+## Business Logic & Fixed Edge Cases
+
+### 1. Security Deduction Logic & Cap
+- **Cap**: 1× basic salary (`target = st.salary`).
+- **Calculation**:
+  - `calcTotalSecurityDeducted(staffId)` sums initial prepaid security (`st.security_paid`) + actual security deductions (`sl.secDed`) from all generated salary sheets (`DB.salary_sheets`).
+  - Total security is capped at 1× basic salary.
+- **Left Staff Security Exemption**:
+  - Active payroll months (including the staff member's **last working month** `month <= st.left_month`) DO deduct security.
+  - Exemption from security ONLY applies to months *after* departure (`month > st.left_month`).
+  - Condition: `st.left_month && month > st.left_month`.
+
+### 2. Approval Pipeline & Overrides
+- `staffApprovalBy(m, sid, key)` prioritizes per-staff approval records (`DB.staff_approvals[m][sid][key]`) before slot-level approvals (`DB.approvals[m][key]`).
+- Distinguishes assigned approver sign-offs from Director overrides (`Director (override)`).
+- The `pipe_approvals` breakdown modal displays slot completion badges (`Complete`, `In Progress`, `Director Override`) and attributes sign-offs correctly.
+
+### 3. UI & Rendering Fixes
+- **Sticky Table Headers**: Table headers (`<thead><th>`) are styled with `position: sticky; top: 0; z-index: 15; background: var(--surface); box-shadow: inset 0 -1px 0 var(--border)`. Section header rows (`tr.sec-hdr-row td`) are non-sticky inline dividers.
+- **Section-Wise Serial No Sorting**:
+  - Helper `getSortedStaff(staffList)` sorts staff by Serial No / ID (`extractSN` parses numeric portion e.g., `S1, S2, S3... S10, S11...` or `A1, A2...`).
+  - Reusable sort picker (`sortPickerHTML()`) allows toggling between `Serial No (S.No / ID)`, `Name`, and `Staff ID`.
+- **Local Cell Edit & Scroll Stability**:
+  - `saveField()` sets `IS_LOCAL_SAVE = true` during local saves.
+  - Firebase `.on('value')` listener checks `!IS_LOCAL_SAVE && !isEditing` before triggering `R()`, preventing DOM destruction and scroll resets while typing in cells.
+  - `R()` captures and restores scroll positions of `.content` and all `.tbl-wrap` / `div[style*="overflow-x:auto"]` containers, as well as cell input focus.
+
+---
+
+## Git Repository Details
+- **Remote URL**: `https://github.com/pdcs2693-a11y/payroll.git`
+- **Branch**: `main`
