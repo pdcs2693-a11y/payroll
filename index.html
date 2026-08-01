@@ -79,11 +79,12 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
 .stat-ico{width:46px;height:46px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:22px;flex-shrink:0}
 .sv{font-size:26px;font-weight:800;color:var(--text);line-height:1}
 .sl{font-size:11px;color:var(--text2);margin-top:5px;font-weight:600;letter-spacing:.2px}
-table{width:100%;border-collapse:collapse;font-size:12px}
-th{padding:8px 10px;text-align:left;color:var(--text3);font-weight:500;border-bottom:1px solid var(--border);font-size:11px;white-space:nowrap}
+table{width:100%;border-collapse:separate;border-spacing:0;font-size:12px}
+th{padding:8px 10px;text-align:left;color:var(--text3);font-weight:600;border-bottom:1px solid var(--border);font-size:11px;white-space:nowrap;position:sticky;top:0;z-index:10;background:var(--surface);box-shadow:inset 0 -1px 0 var(--border)}
 td{padding:8px 10px;border-bottom:1px solid var(--border-soft);color:var(--text);vertical-align:middle}
 tr:last-child td{border-bottom:none}
 tr:hover td{background:var(--inset)}
+tr.sec-hdr-row td{position:sticky;top:31px;z-index:9}
 .inp{width:100%;padding:7px 10px;background:var(--surface2);border:1px solid var(--border);border-radius:7px;color:var(--text);font-size:12px;outline:none}
 .inp:focus{border-color:#3b82f6}
 .inp-sm{width:55px;padding:4px 5px;text-align:center;background:var(--surface2);border:1px solid var(--border);border-radius:5px;color:var(--text);font-size:11px;outline:none}
@@ -1884,7 +1885,7 @@ function pgStaffMgmt(){
       ${ed?'<th></th>':''}
     </tr></thead><tbody>
     ${SECTIONS.flatMap(sec=>{
-      const rows=staff.filter(s=>s.section===sec);
+      const rows=getSortedStaff(staff.filter(s=>s.section===sec));
       if(!rows.length) return [];
       return [secHeaderRow(sec, 9+(ed?1:0)),
         ...rows.map(s=>{
@@ -1946,7 +1947,7 @@ function pgLeftStaff(){
       <th></th>
     </tr></thead><tbody>
     ${SECTIONS.flatMap(sec=>{
-      const rows=staff.filter(s=>s.section===sec);
+      const rows=getSortedStaff(staff.filter(s=>s.section===sec));
       if(!rows.length) return [];
       return [secHeaderRow(sec,7),
         ...rows.map(s=>`<tr class="staff-row" data-search="${ds(s.id+' '+s.name+' '+s.section+' '+s.designation)}">
@@ -2012,7 +2013,7 @@ function pgAttendance(){
         <th>Name</th><th>Sec</th><th>T.Late</th><th>Absent</th><th>Cas.L</th><th>Ann.L</th><th>Sick.L</th><th>Half.L</th><th>Deduction</th><th>Net Pay</th><th>Ack</th>
       </tr></thead><tbody>
       ${SECTIONS.flatMap(sec=>{
-        const rows=staff.filter(s=>s.section===sec);
+        const rows=getSortedStaff(staff.filter(s=>s.section===sec));
         if(!rows.length) return [];
         return [secHeaderRow(sec, 11),
           ...rows.map(s=>{
@@ -2059,7 +2060,7 @@ function pgAttendance(){
       <th>Name</th><th>Quota</th>${hdrs.map(h=>`<th>${h}</th>`).join('')}${ed?'<th></th>':''}
     </tr></thead><tbody>
     ${SECTIONS.flatMap(sec=>{
-      const rows=staff.filter(s=>s.section===sec);
+      const rows=getSortedStaff(staff.filter(s=>s.section===sec));
       if(!rows.length) return [];
       return [secHeaderRow(sec, 2+cols.length+(ed?1:0)),
         ...rows.map(s=>{
@@ -2102,12 +2103,12 @@ function pgAttendanceAck(){
     ${!hasAtt?`<div class="alert aw"><i class="ti ti-alert-triangle"></i> Attendance for ${mLabel} hasn't been generated yet${canManage?' — generate it from the Attendance section first.':'.'}</div>`:`
     ${requested
       ?`<div class="alert ai"><i class="ti ti-info-circle"></i> Acknowledgment requested for <b>${mLabel}</b>. <b>${ackCount}/${staff.length}</b> staff have acknowledged.</div>`
-      :(canManage?`<div class="alert aw"><i class="ti ti-alert-triangle"></i> Acknowledgment hasn't been requested for ${mLabel} yet.</div>`:`<div class="alert ai"><i class="ti ti-info-circle"></i> Acknowledgment hasn't been requested for ${mLabel} yet.</div>`)}
+      :(canManage?`<div class="alert aw"><i class="ti ti-alert-triangle"></i> Acknowledgment hasn't been requested for ${mLabel} yet.</div>`:`<div class="alert ai"><i class="ti ti-angle-info-circle"></i> Acknowledgment hasn't been requested for ${mLabel} yet.</div>`)}
     ${canManage?`<button class="btn ${requested?'bou':'bgr'}" style="width:100%;padding:11px;margin-bottom:14px" onclick="genAttendanceAck('${m}')"><i class="ti ti-send"></i> ${requested?'Re-send / Refresh Acknowledgment Requests':'Generate Attendance Acknowledgment for '+mLabel}</button>`:''}
     ${searchBox('ack-row','Search staff by name…')}
     <div style="overflow-x:auto"><table style="min-width:520px"><thead><tr><th>Name</th><th>Sec</th><th>Status</th><th>Date</th></tr></thead><tbody>
     ${SECTIONS.flatMap(sec=>{
-      const rows=staff.filter(s=>s.section===sec);
+      const rows=getSortedStaff(staff.filter(s=>s.section===sec));
       if(!rows.length) return [];
       return [secHeaderRow(sec,4),
         ...rows.map(s=>{
@@ -2177,7 +2178,7 @@ function salaryTableHTML(list, m, opts={}){
       ${act?`<th>${opts.actionHeader||''}</th>`:''}
     </tr></thead><tbody>
     ${secs.flatMap((sec)=>{
-      const rows=list.filter(s=>s.section===sec);
+      const rows=getSortedStaff(list.filter(s=>s.section===sec));
       if(!rows.length) return [];
       return [secHeaderRow(sec, span),
         ...rows.map((s,i)=>{
@@ -2994,7 +2995,7 @@ function pgLeaveOverview(){
       <th>Casual</th>
     </tr></thead><tbody>
     ${SECTIONS.flatMap(sec=>{
-      const rows=staff.filter(s=>s.section===sec);
+      const rows=getSortedStaff(staff.filter(s=>s.section===sec));
       if(!rows.length) return [];
       return [secHeaderRow(sec, isAdmin?11:10),
         ...rows.map(s=>{
@@ -4699,13 +4700,69 @@ function filterDeds(){
   });
 }
 
+// Extract numeric serial number from staff record (e.g. s.serial_no or 'S10' -> 10, 'A2' -> 2)
+function extractSN(s){
+  if(s && s.serial_no != null && String(s.serial_no).trim() !== '') {
+    const v = parseFloat(s.serial_no);
+    if(!isNaN(v)) return v;
+  }
+  if(s && s.sn != null && String(s.sn).trim() !== '') {
+    const v = parseFloat(s.sn);
+    if(!isNaN(v)) return v;
+  }
+  const match = ((s&&s.id) || '').match(/\d+/);
+  return match ? parseInt(match[0], 10) : 999999;
+}
+
+// Sort staff list section-wise by Serial No (default), Name, or ID
+function getSortedStaff(staffList){
+  const mode = (typeof APP !== 'undefined' && APP && APP.staffSort) || 'sn';
+  const list = [...(staffList||[])];
+  if(mode === 'sn'){
+    return list.sort((a, b) => {
+      const snA = extractSN(a);
+      const snB = extractSN(b);
+      if(snA !== snB) return snA - snB;
+      return (a.id || '').localeCompare(b.id || '', undefined, {numeric: true, sensitivity: 'base'});
+    });
+  }
+  if(mode === 'name'){
+    return list.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+  }
+  if(mode === 'id'){
+    return list.sort((a, b) => (a.id || '').localeCompare(b.id || '', undefined, {numeric: true, sensitivity: 'base'}));
+  }
+  return list;
+}
+
+function sortPickerHTML(){
+  const cur = (typeof APP !== 'undefined' && APP && APP.staffSort) || 'sn';
+  return `<div style="display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--text3)">
+    <i class="ti ti-sort-ascending"></i> <span>Sort:</span>
+    <select class="inp" style="width:auto;padding:4px 8px;font-size:11px" onchange="setStaffSort(this.value)">
+      <option value="sn"${cur==='sn'?' selected':''}>Serial No (S.No / ID)</option>
+      <option value="name"${cur==='name'?' selected':''}>Name</option>
+      <option value="id"${cur==='id'?' selected':''}>Staff ID</option>
+    </select>
+  </div>`;
+}
+
+function setStaffSort(mode){
+  if(typeof APP === 'undefined' || !APP) window.APP={};
+  APP.staffSort = mode;
+  R();
+}
+
 // ─── REUSABLE TABLE SEARCH ────────────────────────────────────
 // searchBox(targetClass): renders an input that live-filters rows carrying
 //   class=targetClass and a data-search="..." attribute (no re-render → keeps focus).
-function searchBox(targetClass, placeholder){
-  return `<div style="position:relative;margin-bottom:12px;max-width:320px">
-    <i class="ti ti-search" style="position:absolute;left:10px;top:50%;transform:translateY(-50%);color:var(--text3);font-size:14px"></i>
-    <input class="inp" data-target="${targetClass}" placeholder="${placeholder||'Search by name…'}" oninput="tblFilter(this)" style="padding-left:30px">
+function searchBox(targetClass, placeholder, showSort=true){
+  return `<div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap">
+    <div style="position:relative;flex:1;max-width:320px;min-width:200px">
+      <i class="ti ti-search" style="position:absolute;left:10px;top:50%;transform:translateY(-50%);color:var(--text3);font-size:14px"></i>
+      <input class="inp" data-target="${targetClass}" placeholder="${placeholder||'Search by name…'}" oninput="tblFilter(this)" style="padding-left:30px">
+    </div>
+    ${showSort?sortPickerHTML():''}
   </div>`;
 }
 function tblFilter(input){
