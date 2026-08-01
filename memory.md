@@ -47,6 +47,12 @@
   - Firebase `.on('value')` listener checks `!IS_LOCAL_SAVE && !isEditing` before triggering `R()`, preventing DOM destruction and scroll resets while typing in cells.
   - `R()` captures and restores scroll positions of `.content` and all `.tbl-wrap` / `div[style*="overflow-x:auto"]` containers, as well as cell input focus.
 
+### 4. Data Archive & PDF Export (Temporary / One-Time Staff Support)
+- **Temporary Staff Records**: `DB.monthly_additions[m]` stores one-time / temporary staff records.
+- **Archive Export**: `generateArchive()`, `buildAndOpenArchive()`, and `openArchiveWindow()` render both regular staff blocks (`archiveStaffBlock`) and temporary staff blocks (`archiveTempStaffBlock`) in monthly, yearly, individual, and complete history PDF exports.
+- **CSV Export**: `downloadStaffDetailsCSV()` exports both regular and temporary staff records.
+- **Stored Periods Table**: `pgDataArchive()` displays counts for Regular Salary records, Attendance, Temp Staff, and Signed Receipts per stored month.
+
 ---
 
 ## Git Repository Details
