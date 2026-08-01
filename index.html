@@ -576,7 +576,12 @@ function normalizeField(field, val){
 }
 
 // Persist one field to /pdcs/<field>. Called after every mutation.
+let IS_LOCAL_SAVE = false;
+let localSaveTimer = null;
 async function saveField(field){
+  IS_LOCAL_SAVE = true;
+  if(localSaveTimer) clearTimeout(localSaveTimer);
+  localSaveTimer = setTimeout(() => { IS_LOCAL_SAVE = false; }, 1200);
   try{
     // Firebase rejects `undefined`; use null to clear an empty branch.
     const val = DB[field];
@@ -638,9 +643,10 @@ async function loadDB(){
         const sm=(DB.settings||{}).selected_month;
         if(sm && sm!==APP.month){ APP.month=sm; }
       } // keep the splash logo/name fresh for next load
-      // Don't re-render while the staff member is mid-signature, or a remote
-      // sync would wipe the canvas. It'll refresh on their next action.
-      if(APP.user && !(APP.modal&&APP.modal.type==='sign_pad')) R();
+      // Don't re-render while local saving, editing an input, or mid-signature,
+      // so live sync doesn't wipe DOM, scroll position or canvas.
+      const isEditing = document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT' || document.activeElement.tagName === 'TEXTAREA');
+      if(APP.user && !(APP.modal&&APP.modal.type==='sign_pad') && !IS_LOCAL_SAVE && !isEditing) R();
     });
   });
 }
@@ -1435,7 +1441,18 @@ function R(){
     tScrolls.push({ idx, top: el.scrollTop, left: el.scrollLeft });
   });
 
-  const activeId = document.activeElement ? document.activeElement.id : null;
+  const activeEl = document.activeElement;
+  const activeId = activeEl ? activeEl.id : null;
+  let cellPos = null;
+  if(activeEl && activeEl.tagName === 'INPUT' && activeEl.closest('tr')){
+    const tr = activeEl.closest('tr');
+    const tbody = tr.closest('tbody');
+    if(tbody){
+      const trIdx = Array.from(tbody.querySelectorAll('tr')).indexOf(tr);
+      const tdIdx = Array.from(tr.children).indexOf(activeEl.closest('td'));
+      cellPos = { trIdx, tdIdx };
+    }
+  }
 
   document.getElementById('app').innerHTML = APP.user ? renderMain() : renderAuth();
 
@@ -1455,6 +1472,20 @@ function R(){
     if(reFocus && typeof reFocus.focus === 'function') {
       try { reFocus.focus({ preventScroll: true }); } catch(e) {}
     }
+  } else if(cellPos){
+    try{
+      const tbody = document.querySelector('tbody');
+      if(tbody){
+        const rows = tbody.querySelectorAll('tr');
+        if(rows[cellPos.trIdx]){
+          const td = rows[cellPos.trIdx].children[cellPos.tdIdx];
+          if(td){
+            const inp = td.querySelector('input');
+            if(inp) inp.focus({ preventScroll: true });
+          }
+        }
+      }
+    }catch(e){}
   }
 }
 
