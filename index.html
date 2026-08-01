@@ -1426,7 +1426,36 @@ function dpToday(id){
 document.addEventListener('click',e=>{ if(!e.target.closest('.dpick')) dpCloseAll(null); });
 
 function R(){
-  document.getElementById('app').innerHTML=APP.user?renderMain():renderAuth();
+  const cEl = document.querySelector('.content');
+  const cTop = cEl ? cEl.scrollTop : 0;
+  const cLeft = cEl ? cEl.scrollLeft : 0;
+
+  const tScrolls = [];
+  document.querySelectorAll('.tbl-wrap, div[style*="overflow-x:auto"]').forEach((el, idx) => {
+    tScrolls.push({ idx, top: el.scrollTop, left: el.scrollLeft });
+  });
+
+  const activeId = document.activeElement ? document.activeElement.id : null;
+
+  document.getElementById('app').innerHTML = APP.user ? renderMain() : renderAuth();
+
+  const newCEl = document.querySelector('.content');
+  if(newCEl){
+    newCEl.scrollTop = cTop;
+    newCEl.scrollLeft = cLeft;
+  }
+
+  document.querySelectorAll('.tbl-wrap, div[style*="overflow-x:auto"]').forEach((el, idx) => {
+    const s = tScrolls.find(x => x.idx === idx);
+    if(s){ el.scrollTop = s.top; el.scrollLeft = s.left; }
+  });
+
+  if(activeId){
+    const reFocus = document.getElementById(activeId);
+    if(reFocus && typeof reFocus.focus === 'function') {
+      try { reFocus.focus({ preventScroll: true }); } catch(e) {}
+    }
+  }
 }
 
 function renderAuth(){
