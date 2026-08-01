@@ -1126,13 +1126,21 @@ function actingApproverKeys(uid, sid){
     return apr && (apr.sections||[]).includes(sec);
   });
 }
-// One approver's decision for a staff member (honours a Director slot-override + legacy).
+// One approver's decision for a staff member (honours per-staff decisions first, then whole-slot approval/override).
 function staffApprovalBy(m, sid, key){
-  if((DB.approvals[m]||{})[key]) return {status:'approved', by:'Director (override)', remarks:'', date:(DB.approvals[m]||{})[key]};
   const rec=(DB.staff_approvals[m]||{})[sid];
-  if(!rec) return null;
-  if(rec.status!==undefined) return rec;   // legacy flat record applies to every slot
-  return rec[key]||null;
+  if(rec){
+    if(rec.status!==undefined) return rec;   // legacy flat record applies to every slot
+    if(rec[key]) return rec[key];
+  }
+  const slotDate=(DB.approvals[m]||{})[key];
+  if(slotDate){
+    const isOverride=typeof slotDate==='string'&&slotDate.includes('Override');
+    const appStaff=approverStaff(key);
+    const byName=isOverride?'Director (override)':(appStaff?appStaff.name:'Director');
+    return {status:'approved', by:byName, remarks:'', date:slotDate};
+  }
+  return null;
 }
 // The CURRENT user's own decision for this staff member (across the slots they hold).
 function myApproverDecision(m, sid){
@@ -3231,6 +3239,8 @@ function monthsWithSheets(){
 }
 // Has the admin generated a salary sheet for this month?
 function sheetGenerated(m){ return Object.keys(DB.salary_sheets[m]||{}).length>0; }
+// Is a staff member's salary ready for a month (sheet generated OR salary released)?
+function salaryReady(sid, m){ return !!((DB.salary_sheets[m]||{})[sid] || staffReleased(m, sid)); }
 // Latest month with a generated salary sheet — caps the director's salary pages so
 // they can't open/approve/release a month the admin hasn't processed yet.
 function lastSheetMonth(){ const ms=monthsWithSheets(); return ms.length?ms[ms.length-1]:new Date().toISOString().slice(0,7); }
@@ -3623,6 +3633,8 @@ function renderModal(){
       const sstaff=slotStaff(apr.key, m);
       const approved=sstaff.filter(s=>{const a=staffApprovalBy(m,s.id,apr.key);return a&&a.status==='approved';}).length;
       const pending=sstaff.filter(s=>!staffApprovalBy(m,s.id,apr.key)).length;
+      const slotVal=(DB.approvals[m]||{})[apr.key];
+      const isOverride=typeof slotVal==='string'&&slotVal.includes('Override');
       const complete=slotComplete(m,apr.key);
       return {
         key: apr.key,
@@ -3632,7 +3644,8 @@ function renderModal(){
         approved,
         pending,
         total: sstaff.length,
-        complete
+        complete,
+        isOverride
       };
     });
 
@@ -3642,7 +3655,11 @@ function renderModal(){
     all.forEach(s=>{
       const cSlots=coveringSlots(s.id);
       const pendSlots=cSlots.filter(slot=>!staffApprovalBy(m,s.id,slot.key));
-      const appSlots=cSlots.filter(slot=>{const a=staffApprovalBy(m,s.id,slot.key);return a&&a.status==='approved';});
+      const appSlots=cSlots.map(slot=>{
+        const a=staffApprovalBy(m,s.id,slot.key);
+        return (a&&a.status==='approved') ? {label: slot.label, by: a.by} : null;
+      }).filter(Boolean);
+
       if(pendSlots.length){
         pendingStaff.push({
           id: s.id,
@@ -3655,7 +3672,7 @@ function renderModal(){
           id: s.id,
           name: s.name,
           section: s.section,
-          approvedBy: appSlots.map(x=>x.label)
+          approvedBy: appSlots.map(x=>x.by ? `${x.label} (${x.by})` : x.label)
         });
       }
     });
@@ -3664,10 +3681,10 @@ function renderModal(){
     
     <div style="font-size:11px;font-weight:700;color:var(--text);margin-bottom:8px;text-transform:uppercase;letter-spacing:.5px">Approver Slots</div>
     <div class="appr-grid" style="margin-bottom:16px">
-      ${slotStats.map(st=>`<div class="appr-card" style="border-left:3px solid ${st.complete?'#34d399':'#fbbf24'}">
+      ${slotStats.map(st=>`<div class="appr-card" style="border-left:3px solid ${st.complete?(st.isOverride?'#a78bfa':'#34d399'):'#fbbf24'}">
         <div style="display:flex;align-items:center;gap:8px">
           <div style="font-weight:700;color:var(--text);font-size:13px">${st.label}</div>
-          <span class="badge ${st.complete?'bg':'by'}" style="margin-left:auto;font-size:9px">${st.complete?'Complete':'In Progress'}</span>
+          <span class="badge ${st.isOverride?'bd':(st.complete?'bg':'by')}" style="margin-left:auto;font-size:9px">${st.isOverride?'Director Override':(st.complete?'Complete':'In Progress')}</span>
         </div>
         <div class="tm" style="margin:4px 0;font-size:11px"><i class="ti ti-user"></i> ${st.assignedName} <span style="color:var(--text4)">·</span> ${st.sections.join(', ')}</div>
         <div style="font-size:11px;color:var(--text3)">
@@ -4763,7 +4780,10 @@ function filterEarnings(){
 
 async function doApprove(m,role){
   if(!DB.approvals[m]) DB.approvals[m]={};
-  DB.approvals[m][role]=new Date().toLocaleDateString();
+  const appStaff=approverStaff(role);
+  const isDir=APP.user&&APP.user.role==='director';
+  const stamp=new Date().toLocaleDateString()+(isDir&&appStaff&&appStaff.id!==APP.user.id?' (Override)':'');
+  DB.approvals[m][role]=stamp;
   await saveField('approvals');R();
 }
 
