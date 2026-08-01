@@ -765,20 +765,17 @@ function salaryForMonth(st, month){
 // Stops once cumulative total reaches 1× basic salary.
 function calcTotalSecurityDeducted(staffId){
   const st=DB.staff_users.find(s=>s.id===staffId&&s.role==='staff');
-  if(!st||!st.security) return 0;
-  const target=st.salary||0; // 1× salary is the cap
-  // Count months that have a generated salary sheet for this staff member.
-  // Sheets are now created manually (with confirmation) and can be undone, so
-  // this only includes months the admin deliberately processed.
+  if(!st) return 0;
+  let total=st.security_paid||0;
   const months=Object.keys(DB.salary_sheets||{})
     .filter(m=>(DB.salary_sheets[m]||{})[staffId])
-    .sort(); // chronological
-  let total=st.security_paid||0; // opening balance already deducted before portal
+    .sort();
   for(const m of months){
-    if(total>=target) break;
-    const secThisMonth=calcSecurityForMonth(staffId,m,total,target);
-    total+=secThisMonth;
+    const sl=calcSlip(staffId, m);
+    if(sl && sl.secDed) total+=sl.secDed;
   }
+  const cap=st.salary||0;
+  if(cap>0 && total>cap) total=cap;
   return Math.round(total);
 }
 
