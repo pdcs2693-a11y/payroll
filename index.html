@@ -3387,11 +3387,12 @@ function pgDataArchive(){
 
   <div class="card">
     <div class="ct"><i class="ti ti-list-details"></i> Stored Periods</div>
-    ${months.length?`<div style="overflow-x:auto"><table style="min-width:420px"><thead><tr><th>Month</th><th>Salary records</th><th>Attendance</th><th>Signed receipts</th></tr></thead><tbody>
+    ${months.length?`<div style="overflow-x:auto"><table style="min-width:480px"><thead><tr><th>Month</th><th>Salary records</th><th>Attendance</th><th>Temp Staff</th><th>Signed receipts</th></tr></thead><tbody>
       ${months.map(m=>`<tr>
         <td style="white-space:nowrap">${fmtMonthLabel(m)}</td>
         <td>${Object.keys(DB.salary_sheets[m]||{}).length}</td>
         <td>${Object.keys(DB.attendance[m]||{}).length}</td>
+        <td>${((DB.monthly_additions||{})[m]||[]).length}</td>
         <td>${Object.keys(DB.receipts[m]||{}).length}</td>
       </tr>`).join('')}
     </tbody></table></div>`:'<p class="tm">No stored data yet.</p>'}
@@ -3410,7 +3411,7 @@ function delScopeChange(){
   document.getElementById('del_g_year').style.display=v==='year'?'block':'none';
 }
 
-// Download staff details as CSV
+// Download staff details as CSV (includes both regular and temporary staff)
 function downloadStaffDetailsCSV(){
   const scope=document.getElementById('dl_staff_scope').value;
   let staffToExport=[];
@@ -3420,28 +3421,56 @@ function downloadStaffDetailsCSV(){
     const st=DB.staff_users.find(s=>s.id===scope);
     if(st) staffToExport=[st];
   }
-  if(!staffToExport.length){toast('No staff members found.','warn');return;}
+
+  let tempsToExport=[];
+  if(scope==='all'){
+    Object.keys(DB.monthly_additions||{}).forEach(m=>{
+      (DB.monthly_additions[m]||[]).forEach(t=>{
+        if(!tempsToExport.some(x=>x.id===t.id)){
+          tempsToExport.push({...t, isTemp: true, month: m});
+        }
+      });
+    });
+  }
   
-  const headers=['ID','Name','Username','Section','Designation','Basic Salary','Join Month','Increment Date','Security','Security %','Bank Name','Account Title','Account No'];
-  const rows=staffToExport.map(s=>{
-    return [
-      s.id,
-      s.name||'',
-      s.username||'',
-      s.section||'',
-      s.designation||'',
-      s.salary||0,
-      s.join_month||'',
-      s.increment_date||'',
-      s.security?'Yes':'No',
-      s.security_pct||0,
-      s.bank_name||'',
-      s.account_title||'',
-      s.account_no||''
-    ].map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(',');
-  });
+  if(!staffToExport.length && !tempsToExport.length){toast('No staff members found.','warn');return;}
   
-  const csv=headers.join(',')+'\n'+rows.join('\n');
+  const headers=['ID','Name','Type','Username','Section','Designation','Basic Salary','Join Month','Increment Date','Security','Security %','Bank Name','Account Title','Account No'];
+  const rows=staffToExport.map(s=>[
+    s.id,
+    s.name||'',
+    'Regular',
+    s.username||'',
+    s.section||'',
+    s.designation||'',
+    s.salary||0,
+    s.join_month||'',
+    s.increment_date||'',
+    s.security?'Yes':'No',
+    s.security_pct||0,
+    s.bank_name||'',
+    s.account_title||'',
+    s.account_no||''
+  ].map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(','));
+
+  const tempRows=tempsToExport.map(t=>[
+    t.id,
+    t.name||'',
+    'Temporary / One-time',
+    '—',
+    t.section||'',
+    t.remarks||'One-time',
+    t.salary||0,
+    t.month||'',
+    '—',
+    'No',
+    0,
+    t.bank_name||'',
+    t.account_title||'',
+    t.account_no||''
+  ].map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(','));
+
+  const csv=headers.join(',')+'\n'+[...rows, ...tempRows].join('\n');
   const blob=new Blob([csv],{type:'text/csv;charset=utf-8;'});
   const url=URL.createObjectURL(blob);
   const a=document.createElement('a');
@@ -3461,24 +3490,26 @@ async function generateArchive(){
   if(scope==='month'){
     const m=(document.getElementById('arc_month')||{}).value;
     if(!m){toast('Please pick a month.','warn');return;}
-    if(!Object.keys(DB.salary_sheets[m]||{}).length){toast('No salary sheet has been generated for '+fmtMonthLabel(m)+'.','warn');return;}
+    const hasRegSheets=Object.keys(DB.salary_sheets[m]||{}).length>0;
+    const hasTempStaff=((DB.monthly_additions||{})[m]||[]).length>0;
+    if(!hasRegSheets && !hasTempStaff){toast('No salary records or temporary staff found for '+fmtMonthLabel(m)+'.','warn');return;}
     months=[m]; title='Salary & Attendance — '+fmtMonthLabel(m);
   } else if(scope==='year'){
     const y=document.getElementById('arc_year').value;
-    months=monthsInYear(y).filter(m=>Object.keys(DB.salary_sheets[m]||{}).length);
-    if(!months.length){toast('No salary sheets were generated in '+y+'.','warn');return;}
+    months=monthsInYear(y).filter(m=>Object.keys(DB.salary_sheets[m]||{}).length || ((DB.monthly_additions||{})[m]||[]).length);
+    if(!months.length){toast('No salary records found in '+y+'.','warn');return;}
     title='Salary & Attendance — Year '+y;
   } else if(scope==='all'){
-    months=monthsWithSheets(); // first issued month → last, all staff
-    if(!months.length){toast('No salary sheets have been generated yet.','warn');return;}
+    months=allDataMonths().filter(m=>Object.keys(DB.salary_sheets[m]||{}).length || ((DB.monthly_additions||{})[m]||[]).length).sort();
+    if(!months.length){toast('No salary sheets or temporary records have been generated yet.','warn');return;}
     title='Complete Salary History — '+fmtMonthLabel(months[0])+' to '+fmtMonthLabel(months[months.length-1]);
   } else {
     const sid=document.getElementById('arc_staff').value;
     const y=document.getElementById('arc_staff_year').value;
     staffIds=[sid];
-    months=(y?monthsInYear(y):monthsWithSheets()).filter(m=>staffIssued(m,sid)).sort();
+    months=(y?monthsInYear(y):allDataMonths()).filter(m=>staffIssued(m,sid) || ((DB.monthly_additions||{})[m]||[]).some(t=>t.id===sid)).sort();
     if(!months.length){toast('No issued salary records found for this staff member'+(y?' in '+y:'')+'.','warn');return;}
-    const st=DB.staff_users.find(x=>x.id===sid)||{};
+    const st=DB.staff_users.find(x=>x.id===sid)||(DB.monthly_additions||{})[months[0]]?.find?.(x=>x.id===sid)||{};
     title='Staff Record — '+(st.name||'')+(y?' ('+y+')':'');
   }
   await buildAndOpenArchive(title, months, staffIds);
@@ -3486,8 +3517,8 @@ async function generateArchive(){
 // Staff: download a single month's salary slip as a print-ready PDF (reuses the
 // archive print pipeline for one staff member / one month).
 function downloadMySlip(m,sid){
-  if(!staffIssued(m,sid)){ toast('The salary sheet for '+fmtMonthLabel(m)+' has not been generated yet.','warn'); return; }
-  const st=DB.staff_users.find(x=>x.id===sid)||{};
+  if(!staffIssued(m,sid) && !((DB.monthly_additions||{})[m]||[]).some(t=>t.id===sid)){ toast('The salary record for '+fmtMonthLabel(m)+' is not available.','warn'); return; }
+  const st=DB.staff_users.find(x=>x.id===sid)||(DB.monthly_additions||{})[m]?.find?.(x=>x.id===sid)||{};
   buildAndOpenArchive('Salary Slip — '+(st.name||'')+' ('+fmtMonthLabel(m)+')',[m],[sid]);
 }
 // Fetch all needed signature images (separate path) then open the print window.
@@ -3501,6 +3532,35 @@ async function buildAndOpenArchive(title, months, staffIds){
   try{ (await Promise.all(sigJobs)).forEach(r=>{if(r&&r.url)sigMap[r.key]=r.url;}); }
   catch(_){/* missing images just render as text */}
   openArchiveWindow(title, months, staffIds, sigMap);
+}
+
+function archiveTempStaffBlock(m, t){
+  const released=staffReleased(m, t.id);
+  const rec=getReceipt(m, t.id);
+  return `<div class="blk" style="border-left:3px solid #7c3aed">
+    <div class="bhd"><b>${t.name||''}</b> — ${t.remarks||'One-time Staff'} <span class="sec">${t.section||''}</span> <span class="sec" style="background:#f3e8ff;color:#6b21a8">Temporary / One-time</span></div>
+    <div class="cols">
+      <div class="col">
+        <div class="lab">Details</div>
+        <table class="mini">
+          <tr><td>Staff Type</td><td>Temporary / One-time</td></tr>
+          <tr><td>Section</td><td>${t.section||'—'}</td></tr>
+          <tr><td>Remarks / Reason</td><td>${t.remarks||'One-time payment'}</td></tr>
+        </table>
+      </div>
+      <div class="col">
+        <div class="lab">Salary</div>
+        <table class="mini">
+          <tr><td>Basic / Payment</td><td>Rs${(t.salary||0).toLocaleString()}</td></tr>
+          <tr class="tot"><td>Net Salary</td><td>Rs${(t.salary||0).toLocaleString()}</td></tr>
+        </table>
+      </div>
+    </div>
+    <div class="stat">
+      <span>Status: <b>${released?'Released':'Not released'}</b></span>
+      <span>Receipt: <b>${rec?'Signed on '+rec.date:'Not signed'}</b></span>
+    </div>
+  </div>`;
 }
 
 function archiveStaffBlock(m, sid, sigMap){
@@ -3557,7 +3617,10 @@ function archiveStaffBlock(m, sid, sigMap){
 
 function openArchiveWindow(title, months, staffIds, sigMap){
   const body=months.map(m=>{
-    const blocks=staffIds.map(sid=>archiveStaffBlock(m,sid,sigMap)).filter(Boolean).join('');
+    const regBlocks=staffIds.map(sid=>archiveStaffBlock(m,sid,sigMap)).filter(Boolean).join('');
+    const temps=((DB.monthly_additions||{})[m]||[]).filter(t=>staffIds.includes(t.id) || staffIds.length>1);
+    const tempBlocks=temps.map(t=>archiveTempStaffBlock(m,t)).filter(Boolean).join('');
+    const blocks=regBlocks + tempBlocks;
     if(!blocks) return '';
     return `<section><h2>${fmtMonthLabel(m)}</h2>${blocks}</section>`;
   }).filter(Boolean).join('');
