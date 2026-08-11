@@ -708,7 +708,7 @@ function getAdminAccounts(){ return DB.staff_users.filter(u=>u.role==='admin'); 
 function hasLeft(st){ return !!(st && st.left_month); }
 // Is this staff member still on payroll for the given 'YYYY-MM'? True for everyone
 // who hasn't left, and for a left member up to & including their last working month.
-function activeInMonth(st, m){ return !st || !st.left_month || m<=st.left_month; }
+function activeInMonth(st, m){ return !st || ((!st.join_month || m>=st.join_month) && (!st.left_month || m<=st.left_month)); }
 // Staff on payroll for a given month (drops anyone who left before it).
 function staffInMonth(m){ return getStaffOnly().filter(s=>activeInMonth(s,m)); }
 // 'YYYY-MM' → next month 'YYYY-MM' (where a left member's refund shows by default).
@@ -4074,6 +4074,8 @@ function renderModal(){
   if(type==='edit_staff'){
     const s=DB.staff_users.find(x=>x.id===data)||{};
     const isManual=s.quota_mode==='manual';
+    const lastHist = s.salary_history && s.salary_history.length ? s.salary_history[s.salary_history.length - 1] : null;
+    const effDefault = lastHist ? lastHist.from : (s.join_month || new Date().toISOString().slice(0,7));
     c=`<div class="mt">Edit Staff <button class="xbtn" onclick="closeModal()">×</button></div>
     <div class="frow">
       <div><label class="lbl">Full Name</label><input id="m_name" class="inp" value="${s.name||''}"></div>
@@ -4089,7 +4091,7 @@ function renderModal(){
       <div><label class="lbl">Designation</label><input id="m_desig" class="inp" value="${s.designation||''}"></div>
       <div><label class="lbl">Basic Salary</label><input id="m_sal" type="number" class="inp" value="${s.salary||0}"></div>
     </div>
-    <div><label class="lbl">Salary Effective From<br><span style="color:var(--text4);font-size:10px">Salary change applies to this month onward; earlier months keep their old salary</span></label><div style="margin-bottom:4px">${monthPicker(new Date().toISOString().slice(0,7),{id:'m_sal_from',style:'width:100%'})}</div></div>
+    <div><label class="lbl">Salary Effective From<br><span style="color:var(--text4);font-size:10px">Salary change applies to this month onward; earlier months keep their old salary</span></label><div style="margin-bottom:4px">${monthPicker(effDefault,{id:'m_sal_from',style:'width:100%'})}</div></div>
     <div class="frow">
       <div><label class="lbl">Join Date</label>${datePicker(s.join_date||'',{id:'m_join_full',style:'width:100%'})}</div>
       <div><label class="lbl">Security % <span style="color:var(--text4);font-size:10px">(0 = disabled)</span></label><input id="m_sec2" type="number" min="0" max="100" class="inp" value="${s.security_pct||0}"></div>
