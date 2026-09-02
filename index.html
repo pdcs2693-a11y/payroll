@@ -947,7 +947,8 @@ function getLeaveBalance(staffId, year){
 // RULES:
 //  DL  (Day Late)   : t_late column. First 2 free. (t_late-2)/4 = deducted days (decimal)
 //  H.L (Half Leave) : hl column — each = 0.5 day
-//  D.Lea (Day Leave): absent days covered by annual/sick leave quota first; excess + casual_leave deducted.
+//  D.Lea (Day Leave): absent + casual_leave — each = 1 full day deducted from salary.
+//                     Absent days ALSO consume the annual leave quota in countLeavesUsed().
 //  Security         : security_pct % of NET salary (after all other deductions).
 //                     Capped so cumulative total never exceeds 1× basic salary.
 //                     Last month: only remaining balance deducted.
@@ -978,30 +979,11 @@ function calcSlip(staffId, month){
   // H.L
   const hlDays=(att.hl||0)*0.5;
 
-  // ── Leave-quota adjustment ──
-  // annual_leave entries are NOT deducted (quota-covered, shown as "Annual Leave").
-  // sick_leave entries are NOT deducted (quota-covered, shown as "Sick Leave").
-  // absent days use annual leave quota first, then sick leave quota; only excess is deducted.
-  // casual_leave is always deducted (unpaid, no quota).
+  // D.Lea: Absent + Casual Leave (each = 1 full day deducted from salary)
+  // Note: Absent ALSO absorbs/consumes annual leave quota in countLeavesUsed().
   const rawAbsent=att.absent||0;
   const rawCasual=att.casual_leave||0;
-  const year=month.slice(0,4);
-  const q=getEffectiveQuota(staffId, year);
-  // Count annual/sick used BEFORE this month (getLeaveBalance includes this month)
-  let annUsedBefore=0, sickUsedBefore=0;
-  Object.keys(DB.attendance).forEach(m=>{
-    if(!m.startsWith(year)||m>=month) return;
-    const a=(DB.attendance[m]||{})[staffId]||{};
-    annUsedBefore+=(a.annual_leave||0)+(a.absent||0);
-    sickUsedBefore+=(a.sick_leave||0);
-  });
-  const annLeft=Math.max(0, (q.annual||12)-annUsedBefore);
-  const sickLeft=Math.max(0, (q.sick||6)-sickUsedBefore);
-  const absentCovered=Math.min(rawAbsent, annLeft);
-  const absentAfterAnn=Math.max(0, rawAbsent-absentCovered);
-  const sickCovered=Math.min(absentAfterAnn, sickLeft);
-  const effectiveAbsent=Math.max(0, absentAfterAnn-sickCovered);
-  const dleaDays=effectiveAbsent+rawCasual;
+  const dleaDays=rawAbsent+rawCasual;
 
   // Custom deductions (only those assigned to THIS month)
   const cds=DB.custom_deds.filter(c=>(c.global||c.staffId===staffId)&&c.month===month);
@@ -1073,6 +1055,13 @@ function calcSlip(staffId, month){
     cdTotal:Math.round(cdTotal), ceTotal:Math.round(ceTotal),
     deduction:Math.round(totalDed), net:Math.round(sal+ceTotal-totalDed), cds, ces, month,
   };
+}
+
+function dleaDetailLabel(sl){
+  if(!sl||!sl.dleaDays) return '';
+  if(sl.absent>0 && sl.casualLeave>0) return `Day Leave (${sl.absent} absent + ${sl.casualLeave} casual leave)`;
+  if(sl.absent>0) return `Absent (${sl.absent} day${sl.absent>1?'s':''})`;
+  return `Casual Leave (${sl.casualLeave} day${sl.casualLeave>1?'s':''})`;
 }
 
 // Built-in approver slots used until an admin customises the list (Manage Users →
@@ -2108,7 +2097,8 @@ function pgAttendance(){
   // Admin editable
   // Columns: Days | T.Late | Absent | Casual Leave | Annual Leave | Sick Leave | H.Leave
   // DL in salary sheet = max(0, T.Late-2)/4  (decimal days)
-  // D.Lea = absent (after annual/sick quota) + casual_leave
+  // D.Lea = absent + casual_leave (each = 1 full day deducted from salary)
+  // Note: absent ALSO absorbs 1 day of annual leave quota in attendance/leave tracking.
   const cols =['days','t_late','absent','casual_leave','annual_leave','sick_leave','hl'];
   const hdrs =['Days','T.Late','Absent','Cas.L','Ann.L','Sick.L','Half.L'];
   return `<div class="card">
@@ -2119,7 +2109,7 @@ function pgAttendance(){
     ${ed?`<div style="display:flex;justify-content:flex-end;margin-bottom:10px"><button class="btn brd bsm" onclick="deleteAttendance('${m}')"><i class="ti ti-trash"></i> Delete Attendance</button></div>`:''}
     <div class="alert ai" style="margin-bottom:10px;font-size:11px">
       <i class="ti ti-info-circle"></i>
-      <span><b>T.Late:</b> first 2 free, then every 4 = 1 day deducted (e.g. 8 lates → 8−2=6 → 6÷4=1.5 days) &nbsp;|&nbsp; <b>Half.L:</b> each = 0.5 day &nbsp;|&nbsp; <b>D.Lea:</b> absent (quota-covered first) + casual leave = paid deduction days</span>
+      <span><b>T.Late:</b> first 2 free, then every 4 = 1 day deducted (e.g. 8 lates → 8−2=6 → 6÷4=1.5 days) &nbsp;|&nbsp; <b>Half.L:</b> each = 0.5 day &nbsp;|&nbsp; <b>Absent + Cas.L:</b> 1 full day deducted each (D.Lea in salary sheet). Absent also consumes annual quota.</span>
     </div>
     ${searchBox('att-row','Search staff by name…')}
     <div style="overflow-x:auto">
@@ -2236,7 +2226,7 @@ function salaryTableHTML(list, m, opts={}){
       <th>Basic</th>
       ${detail?`<th title="Day Late: total lates minus 2 free">D.Late</th>
       <th title="Number of half leaves">Half.L</th>
-      <th title="Day Leave: Absent + Casual Leave">D.Lea</th>
+      <th title="Day Leave: Absent + Casual Leave (1 day deducted each)">D.Lea</th>
       <th>Security</th>
       <th>Custom Ded</th>
       <th style="color:#34d399">Custom Earn</th>`:''}
@@ -2260,7 +2250,7 @@ function salaryTableHTML(list, m, opts={}){
             <td>Rs${sl.salary.toLocaleString()}</td>
             ${detail?`<td style="color:#fb923c">${sl.effectiveLates}</td>
             <td style="color:#fb923c">${sl.hlRaw}</td>
-            <td style="color:#f87171">${sl.dleaDays}</td>
+            <td style="color:#f87171" title="${sl.absent} Absent + ${sl.casualLeave} Casual Leave">${sl.dleaDays}</td>
             <td style="color:#f87171">${sl.secDed>0?`-Rs${sl.secDed.toLocaleString()}${sl.secCompleted?' ✓':''}`:s.security?'<span class="badge bg" style="font-size:9px">Done</span>':'—'}</td>
             <td style="color:#f87171">${sl.cdTotal>0?'-Rs'+sl.cdTotal.toLocaleString():'—'}</td>
             <td style="color:#34d399">${sl.ceTotal>0?'+Rs'+sl.ceTotal.toLocaleString():'—'}</td>`:''}
@@ -3025,7 +3015,7 @@ function pgMyLeaves(){
         <div class="ql2">Unpaid, no quota</div>
       </div>
     </div>
-    <div class="alert ai"><i class="ti ti-info-circle"></i> Absent days first consume annual leave quota, then sick leave quota — only excess beyond both is deducted from salary. Casual leave is always unpaid.</div>
+    <div class="alert ai"><i class="ti ti-info-circle"></i> Absent days use annual quota (1 each) + deduct salary. Carry-forward: unused months accumulate. Casual leave is unpaid.</div>
     <div style="overflow-x:auto">
     <table><thead><tr><th>Month</th><th>Absent</th><th>Ann.L</th><th>Sick.L</th><th>Cas.L</th></tr></thead><tbody>
     ${months.map(mn=>{
@@ -3133,7 +3123,7 @@ function slipHTML(sl,signed,m,uid,canSign){
     ${sl.ces&&sl.ces.length?sl.ces.map(c=>`<div class="sr"><span style="color:#34d399">${c.label}</span><span style="color:#34d399">+Rs${c.amount.toLocaleString()}</span></div>`).join(''):''}
     ${sl.lateDays>0?`<div class="sr"><span style="color:#f87171">Day Late (${sl.tLate} lates − 2 allowed = ${sl.effectiveLates} late)</span><span class="dd">-Rs${Math.round(sl.lateDays*sl.ppd).toLocaleString()}</span></div>`:''}
     ${sl.hlDays>0?`<div class="sr"><span style="color:#f87171">Half Leave (${sl.hlRaw} half leave)</span><span class="dd">-Rs${Math.round(sl.hlDays*sl.ppd).toLocaleString()}</span></div>`:''}
-    ${sl.dleaDays>0?`<div class="sr"><span style="color:#f87171">Day Leave (${sl.absent} absent + ${sl.casualLeave} casual leave)</span><span class="dd">-Rs${Math.round(sl.dleaDays*sl.ppd).toLocaleString()}</span></div>`:''}
+    ${sl.dleaDays>0?`<div class="sr"><span style="color:#f87171">${dleaDetailLabel(sl)}</span><span class="dd">-Rs${Math.round(sl.dleaDays*sl.ppd).toLocaleString()}</span></div>`:''}
     ${sl.secDed>0?`<div class="sr"><span style="color:#f87171">Security (${sl.secPct}%${sl.secCompleted?' — Final payment':''})</span><span class="dd">-Rs${sl.secDed.toLocaleString()}</span></div>`:''}
     ${sl.secCompleted?`<div style="color:#34d399;font-size:11px;padding:4px 0"><i class="ti ti-check-circle"></i> Security fully deducted</div>`:''}
     ${sl.cds.map(c=>`<div class="sr"><span style="color:#f87171">${c.label}</span><span class="dd">-Rs${c.amount.toLocaleString()}</span></div>`).join('')}
@@ -3575,7 +3565,7 @@ function archiveStaffBlock(m, sid, sigMap){
   const ded=sl?[
     sl.lateDays>0?['Day Late ('+sl.effectiveLates+' late)','-Rs'+Math.round(sl.lateDays*sl.ppd).toLocaleString()]:null,
     sl.hlDays>0?['Half Leave ('+sl.hlRaw+')','-Rs'+Math.round(sl.hlDays*sl.ppd).toLocaleString()]:null,
-    sl.dleaDays>0?['Day Leave ('+sl.absent+' absent + '+sl.casualLeave+' casual)','-Rs'+Math.round(sl.dleaDays*sl.ppd).toLocaleString()]:null,
+    sl.dleaDays>0?[dleaDetailLabel(sl),'-Rs'+Math.round(sl.dleaDays*sl.ppd).toLocaleString()]:null,
     sl.secDed>0?['Security ('+sl.secPct+'%)','-Rs'+sl.secDed.toLocaleString()]:null,
     ...sl.cds.map(c=>[c.label,'-Rs'+c.amount.toLocaleString()]),
   ].filter(Boolean):[];
@@ -4354,7 +4344,7 @@ function renderModal(){
         ${sl.ces&&sl.ces.length>1?row('Total Earnings','+Rs'+sl.ceTotal.toLocaleString(),'','#34d399'):''}
         ${row('Day Late','-Rs'+Math.round(sl.lateDays*sl.ppd).toLocaleString(),`(${sl.tLate} lates − 2 allowed = ${sl.effectiveLates} late)`)}
         ${row('Half Leave','-Rs'+Math.round(sl.hlDays*sl.ppd).toLocaleString(),`(${sl.hlRaw} half leave)`)}
-        ${row('Day Leave','-Rs'+Math.round(sl.dleaDays*sl.ppd).toLocaleString(),`(${sl.absent} absent + ${sl.casualLeave} casual leave)`)}
+        ${sl.dleaDays>0?row(sl.absent>0&&sl.casualLeave>0?'Day Leave':(sl.absent>0?'Absent':'Casual Leave'),'-Rs'+Math.round(sl.dleaDays*sl.ppd).toLocaleString(),sl.absent>0&&sl.casualLeave>0?`(${sl.absent} absent + ${sl.casualLeave} casual leave)`:`(${sl.dleaDays} day${sl.dleaDays>1?'s':''})`):''}
         ${row('Security','-Rs'+sl.secDed.toLocaleString(),sl.secDed>0?`(${sl.secPct}%${sl.secCompleted?' · completed':''})`:(sl.secCompleted?'(completed)':''))}
         ${sl.cds&&sl.cds.length?sl.cds.map(cd=>row(cd.label,'-Rs'+cd.amount.toLocaleString(),cd.global?'(all)':'')).join(''):''}
         <tr style="border-top:1px solid #1e293b"><td style="padding:9px 10px;font-weight:700;color:var(--text)">Total Deduction</td><td style="padding:9px 10px;text-align:right;font-weight:700;color:#f87171">-Rs${sl.deduction.toLocaleString()}</td></tr>

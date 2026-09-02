@@ -22,7 +22,14 @@
 
 ## Business Logic & Fixed Edge Cases
 
-### 1. Security Deduction Logic & Cap
+### 1. Attendance & Salary Deduction Rules
+- **Absent Days**: Both **deduct from salary** (1 full day of pay deducted per absent day: `(salary / days) * absent`, reflected under `D.Lea` in the salary sheet) **AND absorb/consume the annual leave quota** (1 quota day per absent day in `countLeavesUsed()`).
+- **Casual Leave (`Cas.L`)**: Deducts from salary (1 full day of pay deducted per day, added to `D.Lea`), unpaid leave with no quota.
+- **Annual (`Ann.L`) & Sick Leave (`Sick.L`)**: Quota-covered paid leaves (consume remaining leave quota, 0 salary deduction).
+- **Lates (`T.Late`)**: First 2 free, then `(t_late - 2) / 4` deducted days.
+- **Half Leave (`Half.L`)**: Each half leave = 0.5 day deducted.
+
+### 2. Security Deduction Logic & Cap
 - **Cap**: 1× basic salary (`target = st.salary`).
 - **Calculation**:
   - `calcTotalSecurityDeducted(staffId)` sums initial prepaid security (`st.security_paid`) + actual security deductions (`sl.secDed`) from all generated salary sheets (`DB.salary_sheets`).
