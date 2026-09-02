@@ -795,7 +795,25 @@ function calcSecurityForMonth(staffId, month, alreadyDeducted, target){
   const ppd=sal/days;
   const lateDays=Math.max(0,(att.t_late||0)-2)/4;
   const hlDays=(att.hl||0)*0.5;
-  const dleaDays=(att.absent||0)+(att.casual_leave||0);
+  let dleaDays=(att.absent||0)+(att.casual_leave||0);
+  if(month < '2026-08'){
+    const year=month.slice(0,4);
+    const q=getEffectiveQuota(staffId, year);
+    let annUsedBefore=0, sickUsedBefore=0;
+    Object.keys(DB.attendance).forEach(m=>{
+      if(!m.startsWith(year)||m>=month) return;
+      const a=(DB.attendance[m]||{})[staffId]||{};
+      annUsedBefore+=(a.annual_leave||0)+(a.absent||0);
+      sickUsedBefore+=(a.sick_leave||0);
+    });
+    const annLeft=Math.max(0, (q.annual||12)-annUsedBefore);
+    const sickLeft=Math.max(0, (q.sick||6)-sickUsedBefore);
+    const absentCovered=Math.min(att.absent||0, annLeft);
+    const absentAfterAnn=Math.max(0, (att.absent||0)-absentCovered);
+    const sickCovered=Math.min(absentAfterAnn, sickLeft);
+    const effectiveAbsent=Math.max(0, absentAfterAnn-sickCovered);
+    dleaDays=effectiveAbsent+(att.casual_leave||0);
+  }
   const cds=DB.custom_deds.filter(c=>(c.global||c.staffId===staffId)&&c.month===month);
   const cdTotal=cds.reduce((a,c)=>a+c.amount,0);
   const ces=(DB.custom_earnings||[]).filter(c=>(c.global||c.staffId===staffId)&&c.month===month);
@@ -979,11 +997,33 @@ function calcSlip(staffId, month){
   // H.L
   const hlDays=(att.hl||0)*0.5;
 
-  // D.Lea: Absent + Casual Leave (each = 1 full day deducted from salary)
-  // Note: Absent ALSO absorbs/consumes annual leave quota in countLeavesUsed().
+  // D.Lea: Absent + Casual Leave
+  // Effective from August 2026 (month >= '2026-08'): absent directly deducts 1 day of salary
+  // (and ALSO absorbs annual leave quota in countLeavesUsed()).
+  // Prior to August 2026 (month < '2026-08'): absent was covered by annual/sick quota first.
   const rawAbsent=att.absent||0;
   const rawCasual=att.casual_leave||0;
-  const dleaDays=rawAbsent+rawCasual;
+  let dleaDays=0;
+  if(month >= '2026-08'){
+    dleaDays=rawAbsent+rawCasual;
+  } else {
+    const year=month.slice(0,4);
+    const q=getEffectiveQuota(staffId, year);
+    let annUsedBefore=0, sickUsedBefore=0;
+    Object.keys(DB.attendance).forEach(m=>{
+      if(!m.startsWith(year)||m>=month) return;
+      const a=(DB.attendance[m]||{})[staffId]||{};
+      annUsedBefore+=(a.annual_leave||0)+(a.absent||0);
+      sickUsedBefore+=(a.sick_leave||0);
+    });
+    const annLeft=Math.max(0, (q.annual||12)-annUsedBefore);
+    const sickLeft=Math.max(0, (q.sick||6)-sickUsedBefore);
+    const absentCovered=Math.min(rawAbsent, annLeft);
+    const absentAfterAnn=Math.max(0, rawAbsent-absentCovered);
+    const sickCovered=Math.min(absentAfterAnn, sickLeft);
+    const effectiveAbsent=Math.max(0, absentAfterAnn-sickCovered);
+    dleaDays=effectiveAbsent+rawCasual;
+  }
 
   // Custom deductions (only those assigned to THIS month)
   const cds=DB.custom_deds.filter(c=>(c.global||c.staffId===staffId)&&c.month===month);
@@ -1059,6 +1099,7 @@ function calcSlip(staffId, month){
 
 function dleaDetailLabel(sl){
   if(!sl||!sl.dleaDays) return '';
+  if(sl.month && sl.month < '2026-08') return `Day Leave (${sl.dleaDays} day${sl.dleaDays>1?'s':''})`;
   if(sl.absent>0 && sl.casualLeave>0) return `Day Leave (${sl.absent} absent + ${sl.casualLeave} casual leave)`;
   if(sl.absent>0) return `Absent (${sl.absent} day${sl.absent>1?'s':''})`;
   return `Casual Leave (${sl.casualLeave} day${sl.casualLeave>1?'s':''})`;

@@ -23,7 +23,8 @@
 ## Business Logic & Fixed Edge Cases
 
 ### 1. Attendance & Salary Deduction Rules
-- **Absent Days**: Both **deduct from salary** (1 full day of pay deducted per absent day: `(salary / days) * absent`, reflected under `D.Lea` in the salary sheet) **AND absorb/consume the annual leave quota** (1 quota day per absent day in `countLeavesUsed()`).
+- **Effective Month**: The direct absent deduction policy takes effect **from August 2026 onward (`month >= '2026-08'`)**. Prior months (`month < '2026-08'`) preserve historical quota-covered calculations so previous months' salary sheets are never altered.
+- **Absent Days (from Aug 2026)**: Both **deduct from salary** (1 full day of pay deducted per absent day: `(salary / days) * absent`, reflected under `D.Lea` in the salary sheet) **AND absorb/consume the annual leave quota** (1 quota day per absent day in `countLeavesUsed()`).
 - **Casual Leave (`Cas.L`)**: Deducts from salary (1 full day of pay deducted per day, added to `D.Lea`), unpaid leave with no quota.
 - **Annual (`Ann.L`) & Sick Leave (`Sick.L`)**: Quota-covered paid leaves (consume remaining leave quota, 0 salary deduction).
 - **Lates (`T.Late`)**: First 2 free, then `(t_late - 2) / 4` deducted days.
