@@ -33,7 +33,7 @@
 ### 2. Security Deduction Logic, Cap & Historical Locking
 - **Cap**: 1× basic salary (`monthCap = salaryForMonth(st, month)` per month; once completed in an earlier month, stays completed across later salary increments).
 - **Calculation**:
-  - `calcSecurityTimeline(st)` solves security chronologically across generated sheets, honoring locked snapshots first (`DB.salary_sheets[m][sid] = { issued: true, secDed, secPct, secCompleted, locked: true }`), then `left_month`, `security_stop_month`, and `monthCap`.
+  - `calcSecurityTimeline(st)` solves security chronologically across generated sheets, honoring locked snapshots first (`DB.salary_sheets[m][sid] = { issued: true, secDed, secPct, secCompleted, locked: true }`), then skipping pre-joining (`m < join_month`), post-departure (`m > left_month`), and stopped (`m >= security_stop_month`) months, and applying `monthCap`.
   - `calcTotalSecurityDeducted(staffId)` sums initial pre-portal security (`st.security_paid`) + actual security deductions (`sl.secDed`) from all generated salary sheets.
   - `getSecuritySummary(staffId, refMonth)` provides unified status/progress for Staff Records and Staff Home.
 - **Stop / Completed From Month (`st.security_stop_month`)**:

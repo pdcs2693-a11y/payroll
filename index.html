@@ -854,12 +854,13 @@ function calcSecurityTimeline(st, includeMonth){
       continue;
     }
 
+    const secExemptPreJoin=!!(st.join_month && m<st.join_month);
     const secExemptLeft=!!(st.left_month && m>st.left_month);
     const secStopped=!!(st.security_stop_month && m>=st.security_stop_month);
     const pct=cfgPct/100;
     let secDed=0, secCompleted=false, secRemaining=0;
 
-    if(st.security && !secExemptLeft){
+    if(st.security && !secExemptLeft && !secExemptPreJoin){
       if(pct<=0){
         secCompleted=true; completed=true;
       } else if(secStopped || completed){
@@ -934,7 +935,7 @@ function getSecuritySummary(staffId, refMonth){
   const stoppedByMonth=!!(st.security_stop_month && nowM>=st.security_stop_month);
   const completedEarlier=tl.completed;
   const done=(secOn && (prepaid || stoppedByMonth || completedEarlier || (target>0 && deducted>=target)))
-    || (!secOn && deducted>0 && (stoppedByMonth || completedEarlier));
+    || (!secOn && deducted>0);
   const remaining=(done || prepaid)?0:Math.max(0, target-deducted);
   const pctDone=(done || prepaid)?100:(target>0?Math.min(100, Math.round(deducted/target*100)):0);
   return {secOn, secDocs, prepaid, target, deducted, remaining, pctDone, done, stoppedByMonth};
@@ -944,6 +945,7 @@ function getSecuritySummary(staffId, refMonth){
 function calcSecurityForMonth(staffId, month, alreadyDeducted, target){
   const st=DB.staff_users.find(s=>s.id===staffId&&s.role==='staff');
   if(!st||!st.security) return 0;
+  if(st.join_month && month<st.join_month) return 0;
   if(st.left_month && month>st.left_month) return 0;
   if(st.security_stop_month && month>=st.security_stop_month) return 0;
   const remaining=target-(alreadyDeducted||0);
@@ -2023,11 +2025,10 @@ function analyzeSecurityRecovery(){
 
       const rel=releaseRec(m, s.id);
       if(!rel){
+        if((s.join_month && m<s.join_month) || (s.left_month && m>s.left_month)) continue;
         const sl=calcSlip(s.id, m);
         const base=calcMonthBase(s, s.id, m);
-        const pct=(s.security_pct>0?s.security_pct:10)/100;
-        const estSec=s.security_pct>0?Math.round(base.netBeforeSec*pct):0;
-        unreleasedEst.push({month:m, currentSec:sl?sl.secDed:0, estSec});
+        unreleasedEst.push({month:m, currentSec:sl?sl.secDed:0, netBeforeSec:base.netBeforeSec, estSec:0});
         continue;
       }
       if(rel.amount==null) continue; // legacy string release without snapshotted amount
@@ -2055,6 +2056,8 @@ function analyzeSecurityRecovery(){
 
     if(hasMismatch){
       const curPaid=s.security_paid||0;
+      const effPct=(s.security_pct>0?s.security_pct:(recoveredSum>0?10:0))/100;
+      unreleasedEst.forEach(u=>{ u.estSec=Math.round(u.netBeforeSec*effPct); });
       const unreleasedSum=unreleasedEst.reduce((a,x)=>a+x.estSec, 0);
       const looksCumulative=curPaid>0 && curPaid>=recoveredSum;
       const suggestWithoutUnreleased=looksCumulative?Math.max(0, curPaid-recoveredSum):curPaid;
@@ -5604,6 +5607,9 @@ async function applySecurityRecovery(){
     const stopEl=document.getElementById('rec_stop_'+st.id);
     if(paidEl) st.security_paid=Math.max(0, parseInt(paidEl.value)||0);
     if(stopEl && stopEl.value!==undefined) st.security_stop_month=stopEl.value||'';
+    if(st.security_stop_month && !(st.security_pct>0) && item.recoveredSum>0){
+      st.security_pct=(item.months.find(x=>x.pct>0)?.pct)||10;
+    }
     st.security=(st.security_pct>0)||(st.security_paid>0);
   }
 
