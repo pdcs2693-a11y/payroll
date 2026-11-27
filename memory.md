@@ -30,11 +30,17 @@
 - **Lates (`T.Late`)**: First 2 free, then `(t_late - 2) / 4` deducted days.
 - **Half Leave (`Half.L`)**: Each half leave = 0.5 day deducted.
 
-### 2. Security Deduction Logic & Cap
-- **Cap**: 1× basic salary (`target = st.salary`).
+### 2. Security Deduction Logic, Cap & Historical Locking
+- **Cap**: 1× basic salary (`monthCap = salaryForMonth(st, month)` per month; once completed in an earlier month, stays completed across later salary increments).
 - **Calculation**:
-  - `calcTotalSecurityDeducted(staffId)` sums initial prepaid security (`st.security_paid`) + actual security deductions (`sl.secDed`) from all generated salary sheets (`DB.salary_sheets`).
-  - Total security is capped at 1× basic salary.
+  - `calcSecurityTimeline(st)` solves security chronologically across generated sheets, honoring locked snapshots first (`DB.salary_sheets[m][sid] = { issued: true, secDed, secPct, secCompleted, locked: true }`), then `left_month`, `security_stop_month`, and `monthCap`.
+  - `calcTotalSecurityDeducted(staffId)` sums initial pre-portal security (`st.security_paid`) + actual security deductions (`sl.secDed`) from all generated salary sheets.
+  - `getSecuritySummary(staffId, refMonth)` provides unified status/progress for Staff Records and Staff Home.
+- **Stop / Completed From Month (`st.security_stop_month`)**:
+  - Optional `'YYYY-MM'` month that stops monthly security deductions from that month onward without retroactively altering earlier months.
+- **Release Snapshots & History Recovery**:
+  - Releasing a salary snapshots `{ issued: true, secDed, secPct, secCompleted, locked: true }` onto `DB.salary_sheets[m][sid]` (and `genSheet` preserves locked entries).
+  - `analyzeSecurityRecovery()` / `openModal('recover_security')` compares unlocked released months against `DB.staff_releases[m][sid].amount` to restore and lock historical deductions and adjust cumulative `security_paid` overrides.
 - **Left Staff Security Exemption**:
   - Active payroll months (including the staff member's **last working month** `month <= st.left_month`) DO deduct security.
   - Exemption from security ONLY applies to months *after* departure (`month > st.left_month`).

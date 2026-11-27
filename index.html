@@ -760,43 +760,29 @@ function salaryForMonth(st, month){
   return (st && st.salary)||0;
 }
 
-// ─── SECURITY TOTAL ───────────────────────────────────────────
-// Sum of security deducted across all GENERATED months, in chronological order.
-// Stops once cumulative total reaches 1× basic salary.
-function calcTotalSecurityDeducted(staffId){
-  const st=DB.staff_users.find(s=>s.id===staffId&&s.role==='staff');
-  if(!st) return 0;
-  let total=st.security_paid||0;
-  const months=Object.keys(DB.salary_sheets||{})
-    .filter(m=>(DB.salary_sheets[m]||{})[staffId])
-    .sort();
-  for(const m of months){
-    const sl=calcSlip(staffId, m);
-    if(sl && sl.secDed) total+=sl.secDed;
-  }
-  const cap=st.salary||0;
-  if(cap>0 && total>cap) total=cap;
-  return Math.round(total);
-}
-
-// Calculate security deduction for ONE month given already-deducted total so far.
-// Returns the exact amount to deduct (capped at remaining balance).
-function calcSecurityForMonth(staffId, month, alreadyDeducted, target){
-  const st=DB.staff_users.find(s=>s.id===staffId&&s.role==='staff');
-  if(!st||!st.security) return 0;
-  // After last working month, staff is exempt — no security is taken after a member has left.
-  if(st.left_month && month>st.left_month) return 0;
-  const remaining=target-(alreadyDeducted||0);
-  if(remaining<=0) return 0;
-  // Compute net BEFORE security (base deductions only)
+// ─── SECURITY & MONTHLY BASE CALCULATION ──────────────────────
+// Shared base-deduction / net-before-security calculation for one staff member & month.
+function calcMonthBase(st, staffId, month){
   const att=((DB.attendance[month]||{})[staffId])||{};
   const sal=salaryForMonth(st, month);
   const days=att.days||daysInMonth(month);
   const ppd=sal/days;
-  const lateDays=Math.max(0,(att.t_late||0)-2)/4;
-  const hlDays=(att.hl||0)*0.5;
-  let dleaDays=(att.absent||0)+(att.casual_leave||0);
-  if(month < '2026-08'){
+
+  const tLate=att.t_late||0;
+  const effectiveLates=Math.max(0,tLate-2);
+  const lateDays=effectiveLates/4;
+
+  const hlRaw=att.hl||0;
+  const hlDays=hlRaw*0.5;
+
+  // D.Lea: Absent + Casual Leave. From Aug 2026 onward absent deducts salary directly;
+  // prior to Aug 2026 absent was covered by remaining annual/sick leave quota first.
+  const rawAbsent=att.absent||0;
+  const rawCasual=att.casual_leave||0;
+  let dleaDays=0;
+  if(month >= '2026-08'){
+    dleaDays=rawAbsent+rawCasual;
+  } else {
     const year=month.slice(0,4);
     const q=getEffectiveQuota(staffId, year);
     let annUsedBefore=0, sickUsedBefore=0;
@@ -808,25 +794,164 @@ function calcSecurityForMonth(staffId, month, alreadyDeducted, target){
     });
     const annLeft=Math.max(0, (q.annual||12)-annUsedBefore);
     const sickLeft=Math.max(0, (q.sick||6)-sickUsedBefore);
-    const absentCovered=Math.min(att.absent||0, annLeft);
-    const absentAfterAnn=Math.max(0, (att.absent||0)-absentCovered);
+    const absentCovered=Math.min(rawAbsent, annLeft);
+    const absentAfterAnn=Math.max(0, rawAbsent-absentCovered);
     const sickCovered=Math.min(absentAfterAnn, sickLeft);
     const effectiveAbsent=Math.max(0, absentAfterAnn-sickCovered);
-    dleaDays=effectiveAbsent+(att.casual_leave||0);
+    dleaDays=effectiveAbsent+rawCasual;
   }
+
   const cds=DB.custom_deds.filter(c=>(c.global||c.staffId===staffId)&&c.month===month);
   const cdTotal=cds.reduce((a,c)=>a+c.amount,0);
   const ces=(DB.custom_earnings||[]).filter(c=>(c.global||c.staffId===staffId)&&c.month===month);
   const ceTotal=ces.reduce((a,c)=>a+c.amount,0);
+
   const baseDed=(lateDays+hlDays+dleaDays)*ppd+cdTotal;
   const netBeforeSec=Math.max(0, sal+ceTotal-baseDed);
-  // 0% = prepaid/fixed security → no monthly deduction. Only fall back to 10%
-  // when the percentage was never set (legacy records), never for an explicit 0.
+  return {
+    sal, days, ppd, tLate, effectiveLates, lateDays,
+    hlRaw, hlDays, rawAbsent, rawCasual, dleaDays,
+    annualLeave:att.annual_leave||0, sickLeave:att.sick_leave||0,
+    cds, cdTotal, ces, ceTotal, baseDed, netBeforeSec,
+  };
+}
+
+// Chronological security solver across all generated sheets (plus optional preview month).
+// Locked snapshots (stored when a month is released or recovered) are preserved verbatim so
+// later edits to security_paid, security_pct, security_stop_month, or salary never rewrite history.
+function calcSecurityTimeline(st, includeMonth){
+  const byMonth={};
+  if(!st||st.role!=='staff') return {byMonth, total:0, completed:false, hasLocked:false};
+  const monthSet=new Set(
+    Object.keys(DB.salary_sheets||{}).filter(m=>(DB.salary_sheets[m]||{})[st.id])
+  );
+  if(includeMonth) monthSet.add(includeMonth);
+  const months=[...monthSet].sort();
+
+  let total=st.security_paid||0;
+  let completed=false;
+  let hasLocked=false;
+  const cfgPct=st.security_pct==null?10:st.security_pct;
+
+  for(const m of months){
+    const entry=(DB.salary_sheets[m]||{})[st.id];
+    const isLocked=!!(entry && typeof entry==='object' && entry.secDed!=null);
+    const monthCap=salaryForMonth(st, m);
+
+    if(isLocked){
+      hasLocked=true;
+      const secDed=Math.max(0, Number(entry.secDed)||0);
+      const secPct=entry.secPct!=null?entry.secPct:cfgPct;
+      const prevTotal=total;
+      total+=secDed;
+      const secRemaining=Math.max(0, monthCap-prevTotal);
+      const secCompleted=!!entry.secCompleted || (monthCap>0 && total>=monthCap-0.01);
+      if(secCompleted) completed=true;
+      byMonth[m]={
+        secDed:Math.round(secDed), rawSecDed:secDed, secPct,
+        secCompleted, secRemaining:Math.round(secRemaining), secTotal:Math.round(total), locked:true,
+      };
+      continue;
+    }
+
+    const secExemptLeft=!!(st.left_month && m>st.left_month);
+    const secStopped=!!(st.security_stop_month && m>=st.security_stop_month);
+    const pct=cfgPct/100;
+    let secDed=0, secCompleted=false, secRemaining=0;
+
+    if(st.security && !secExemptLeft){
+      if(pct<=0){
+        secCompleted=true; completed=true;
+      } else if(secStopped || completed){
+        secCompleted=true; completed=true;
+      } else {
+        secRemaining=Math.max(0, monthCap-total);
+        if(secRemaining<=0.005){
+          secRemaining=0; secCompleted=true; completed=true;
+        } else {
+          const base=calcMonthBase(st, st.id, m);
+          const fullSec=base.netBeforeSec*pct;
+          secDed=Math.min(fullSec, secRemaining);
+          total+=secDed;
+          secCompleted=(secRemaining-secDed)<=0.005;
+          if(secCompleted) completed=true;
+        }
+      }
+    }
+    byMonth[m]={
+      secDed:Math.round(secDed), rawSecDed:secDed, secPct:cfgPct,
+      secCompleted, secRemaining:Math.round(secRemaining), secTotal:Math.round(total), locked:false,
+    };
+  }
+  return {byMonth, total, completed, hasLocked};
+}
+
+// Save / clear per-month security snapshot on DB.salary_sheets[m][sid] when releasing/unreleasing.
+function lockSheetSnapshot(m, sid, sl){
+  if(!sl || !DB.staff_users.some(u=>u.id===sid&&u.role==='staff')) return;
+  if(!DB.salary_sheets[m]) DB.salary_sheets[m]={};
+  DB.salary_sheets[m][sid]={
+    issued:true,
+    secDed:sl.secDed,
+    secPct:sl.secPct,
+    secCompleted:!!sl.secCompleted,
+    locked:true,
+  };
+}
+function unlockSheetSnapshot(m, sid){
+  if(DB.salary_sheets[m] && DB.salary_sheets[m][sid]){
+    DB.salary_sheets[m][sid]=true;
+  }
+}
+
+// ─── SECURITY TOTAL ───────────────────────────────────────────
+// Sum of pre-portal security + security deducted across all GENERATED months.
+function calcTotalSecurityDeducted(staffId){
+  const st=DB.staff_users.find(s=>s.id===staffId&&s.role==='staff');
+  if(!st) return 0;
+  const tl=calcSecurityTimeline(st);
+  let total=st.security_paid||0;
+  Object.keys(DB.salary_sheets||{})
+    .filter(m=>(DB.salary_sheets[m]||{})[staffId])
+    .forEach(m=>{ const r=tl.byMonth[m]; if(r && r.secDed) total+=r.secDed; });
+  const cap=st.salary||0;
+  // Clamp tiny rounding overshoot (e.g. 1-2 Rs) when not exceeding via manual opening balance/locked rows.
+  if(cap>0 && total>cap && total-cap<=2 && !tl.hasLocked && !(st.security_paid>cap)) total=cap;
+  return Math.round(total);
+}
+
+// Unified security status summary for Staff Records and Staff Home cards.
+function getSecuritySummary(staffId, refMonth){
+  const st=DB.staff_users.find(s=>s.id===staffId&&s.role==='staff');
+  if(!st) return {secOn:false,secDocs:false,prepaid:false,target:0,deducted:0,remaining:0,pctDone:0,done:false,stoppedByMonth:false};
+  const nowM=refMonth||new Date().toISOString().slice(0,7);
+  const secOn=!!st.security;
+  const secDocs=!!st.security_docs;
+  const prepaid=secOn && !(st.security_pct>0);
+  const target=st.salary||0;
+  const deducted=calcTotalSecurityDeducted(staffId);
+  const tl=calcSecurityTimeline(st);
+  const stoppedByMonth=!!(st.security_stop_month && nowM>=st.security_stop_month);
+  const completedEarlier=tl.completed;
+  const done=(secOn && (prepaid || stoppedByMonth || completedEarlier || (target>0 && deducted>=target)))
+    || (!secOn && deducted>0 && (stoppedByMonth || completedEarlier));
+  const remaining=(done || prepaid)?0:Math.max(0, target-deducted);
+  const pctDone=(done || prepaid)?100:(target>0?Math.min(100, Math.round(deducted/target*100)):0);
+  return {secOn, secDocs, prepaid, target, deducted, remaining, pctDone, done, stoppedByMonth};
+}
+
+// Calculate security deduction for ONE month given already-deducted total so far.
+function calcSecurityForMonth(staffId, month, alreadyDeducted, target){
+  const st=DB.staff_users.find(s=>s.id===staffId&&s.role==='staff');
+  if(!st||!st.security) return 0;
+  if(st.left_month && month>st.left_month) return 0;
+  if(st.security_stop_month && month>=st.security_stop_month) return 0;
+  const remaining=target-(alreadyDeducted||0);
+  if(remaining<=0) return 0;
+  const base=calcMonthBase(st, staffId, month);
   const pct=(st.security_pct==null?10:st.security_pct)/100;
   if(pct<=0) return 0;
-  const fullSec=netBeforeSec*pct;
-  // Cap at remaining balance
-  return Math.min(fullSec, remaining);
+  return Math.min(base.netBeforeSec*pct, remaining);
 }
 
 // ─── INCREMENT DATE ────────────────────────────────────────────
@@ -984,116 +1109,23 @@ function calcSlip(staffId, month){
       cdTotal:0, ceTotal:0, deduction:0, net:ma.salary||0, cds:[], ces:[], month};
     return null;
   }
-  const att=((DB.attendance[month]||{})[staffId])||{};
-  const sal=salaryForMonth(st, month);
-  const days=att.days||daysInMonth(month);
-  const ppd=sal/days;
-
-  // DL
-  const tLate=att.t_late||0;
-  const effectiveLates=Math.max(0,tLate-2);
-  const lateDays=effectiveLates/4;
-
-  // H.L
-  const hlDays=(att.hl||0)*0.5;
-
-  // D.Lea: Absent + Casual Leave
-  // Effective from August 2026 (month >= '2026-08'): absent directly deducts 1 day of salary
-  // (and ALSO absorbs annual leave quota in countLeavesUsed()).
-  // Prior to August 2026 (month < '2026-08'): absent was covered by annual/sick quota first.
-  const rawAbsent=att.absent||0;
-  const rawCasual=att.casual_leave||0;
-  let dleaDays=0;
-  if(month >= '2026-08'){
-    dleaDays=rawAbsent+rawCasual;
-  } else {
-    const year=month.slice(0,4);
-    const q=getEffectiveQuota(staffId, year);
-    let annUsedBefore=0, sickUsedBefore=0;
-    Object.keys(DB.attendance).forEach(m=>{
-      if(!m.startsWith(year)||m>=month) return;
-      const a=(DB.attendance[m]||{})[staffId]||{};
-      annUsedBefore+=(a.annual_leave||0)+(a.absent||0);
-      sickUsedBefore+=(a.sick_leave||0);
-    });
-    const annLeft=Math.max(0, (q.annual||12)-annUsedBefore);
-    const sickLeft=Math.max(0, (q.sick||6)-sickUsedBefore);
-    const absentCovered=Math.min(rawAbsent, annLeft);
-    const absentAfterAnn=Math.max(0, rawAbsent-absentCovered);
-    const sickCovered=Math.min(absentAfterAnn, sickLeft);
-    const effectiveAbsent=Math.max(0, absentAfterAnn-sickCovered);
-    dleaDays=effectiveAbsent+rawCasual;
-  }
-
-  // Custom deductions (only those assigned to THIS month)
-  const cds=DB.custom_deds.filter(c=>(c.global||c.staffId===staffId)&&c.month===month);
-  const cdTotal=cds.reduce((a,c)=>a+c.amount,0);
-
-  // Custom earnings (only those assigned to THIS month)
-  const ces=(DB.custom_earnings||[]).filter(c=>(c.global||c.staffId===staffId)&&c.month===month);
-  const ceTotal=ces.reduce((a,c)=>a+c.amount,0);
-
-  // Base deductions (everything except security)
-  let baseDed=(lateDays+hlDays+dleaDays)*ppd+cdTotal;
-
-  // Net before security (salary + earnings - deductions)
-  const netBeforeSec=Math.max(0, sal+ceTotal-baseDed);
-
-  // Security — apply on netBeforeSec, capped at remaining balance.
-  // A staff member's LAST working month (and anything after) is exempt: they keep
-  // their full salary that month re: security — the deposit is refunded separately.
-  let secDed=0;
-  let secCompleted=false;
-  let secRemaining=0;
-  let secTotal=0;
-  const secExemptLeft = st.left_month && month>st.left_month;
-  if(st.security && !secExemptLeft){
-    const target=st.salary||0; // 1× (latest) basic salary cap
-    if(!(st.security_pct>0)){
-      // Scenario 1: fixed PREPAID security (% = 0). The already-deducted amount
-      // is the full security — complete, nothing more to deduct.
-      secTotal=st.security_paid||0;
-      secCompleted=true; secDed=0; secRemaining=0;
-    } else {
-      // Sum security from earlier months that have a generated salary sheet.
-      const prevMonths=Object.keys(DB.salary_sheets||{})
-        .filter(m=>m<month&&(DB.salary_sheets[m]||{})[staffId])
-        .sort();
-      // Seed with any security already deducted before the portal started tracking
-      // (entered when adding the staff mid-session) so we never double-deduct.
-      let prevTotal=st.security_paid||0;
-      for(const pm of prevMonths){
-        if(prevTotal>=target) break;
-        prevTotal+=calcSecurityForMonth(staffId,pm,prevTotal,target);
-      }
-      secRemaining=Math.max(0, target-prevTotal);
-      if(secRemaining<=0){
-        secCompleted=true;
-        secDed=0;
-      } else {
-        const pct=(st.security_pct||10)/100;
-        const fullSec=netBeforeSec*pct;
-        secDed=Math.min(fullSec, secRemaining);
-        secCompleted=(secDed>=secRemaining);
-      }
-      secTotal=prevTotal+secDed;
-    }
-  }
-
-  const totalDed=baseDed+secDed;
+  const base=calcMonthBase(st, staffId, month);
+  const tl=calcSecurityTimeline(st, month);
+  const sec=tl.byMonth[month]||{secDed:0, rawSecDed:0, secPct:st.security_pct==null?10:st.security_pct, secCompleted:false, secRemaining:0, secTotal:0};
+  const totalDed=base.baseDed+sec.rawSecDed;
 
   return {
     id:staffId, name:st.name, section:st.section, designation:st.designation,
-    salary:sal, days,
-    tLate, effectiveLates, lateDays,
-    hlRaw:att.hl||0, hlDays,
-    absent:att.absent||0, casualLeave:att.casual_leave||0, dleaDays,
-    annualLeave:att.annual_leave||0, sickLeave:att.sick_leave||0,
-    ppd, netBeforeSec:Math.round(netBeforeSec),
-    secDed:Math.round(secDed), secPct:st.security_pct||10,
-    secCompleted, secRemaining:Math.round(secRemaining), secTotal:Math.round(secTotal),
-    cdTotal:Math.round(cdTotal), ceTotal:Math.round(ceTotal),
-    deduction:Math.round(totalDed), net:Math.round(sal+ceTotal-totalDed), cds, ces, month,
+    salary:base.sal, days:base.days,
+    tLate:base.tLate, effectiveLates:base.effectiveLates, lateDays:base.lateDays,
+    hlRaw:base.hlRaw, hlDays:base.hlDays,
+    absent:base.rawAbsent, casualLeave:base.rawCasual, dleaDays:base.dleaDays,
+    annualLeave:base.annualLeave, sickLeave:base.sickLeave,
+    ppd:base.ppd, netBeforeSec:Math.round(base.netBeforeSec),
+    secDed:sec.secDed, secPct:sec.secPct,
+    secCompleted:sec.secCompleted, secRemaining:sec.secRemaining, secTotal:sec.secTotal,
+    cdTotal:Math.round(base.cdTotal), ceTotal:Math.round(base.ceTotal),
+    deduction:Math.round(totalDed), net:Math.round(base.sal+base.ceTotal-totalDed), cds:base.cds, ces:base.ces, month,
   };
 }
 
@@ -1370,6 +1402,16 @@ function mpPick(id,mi){
   el.querySelector('.mpick-btn').classList.remove('mpick-empty');
   el.classList.remove('open');
   mpRefresh(el);
+}
+function clearMonthPicker(inputId, placeholder){
+  const inp=document.getElementById(inputId); if(!inp) return;
+  inp.value='';
+  const el=inp.closest('.mpick'); if(!el) return;
+  el.dataset.val='';
+  const disp=el.querySelector('.mpick-disp'); if(disp) disp.textContent=placeholder||'Select month';
+  const btn=el.querySelector('.mpick-btn'); if(btn) btn.classList.add('mpick-empty');
+  mpRefresh(el);
+  inp.dispatchEvent(new Event('change'));
 }
 // close any open picker when clicking outside it
 document.addEventListener('click',e=>{ if(!e.target.closest('.mpick')) mpCloseAll(null); });
@@ -1955,12 +1997,107 @@ function pgManageUsers(){
   </div>`:''}`;
 }
 
+// Scan generated + released salary records for mismatches caused by retroactive edits
+// (e.g. changing security_paid, security_pct, or salary after past months were released).
+function canRecoverSecurity(){
+  return !!(APP.user && (APP.user.role==='director' || (isAdminLike() && (canEdit('staff_mgmt') || canEdit('salary_sheet') || canEdit('data_archive')))));
+}
+function analyzeSecurityRecovery(){
+  const staff=getStaffOnly();
+  const mismatches=[];
+  const lockableAll=[];
+  let unlockedCount=0;
+
+  for(const s of staff){
+    const issuedMonths=Object.keys(DB.salary_sheets||{})
+      .filter(m=>(DB.salary_sheets[m]||{})[s.id])
+      .sort();
+    const staffMonths=[];
+    const unreleasedEst=[];
+    let recoveredSum=0;
+    let hasMismatch=false;
+
+    for(const m of issuedMonths){
+      const entry=(DB.salary_sheets[m]||{})[s.id];
+      if(entry && typeof entry==='object' && entry.secDed!=null) continue; // already locked
+
+      const rel=releaseRec(m, s.id);
+      if(!rel){
+        const sl=calcSlip(s.id, m);
+        const base=calcMonthBase(s, s.id, m);
+        const pct=(s.security_pct>0?s.security_pct:10)/100;
+        const estSec=s.security_pct>0?Math.round(base.netBeforeSec*pct):0;
+        unreleasedEst.push({month:m, currentSec:sl?sl.secDed:0, estSec});
+        continue;
+      }
+      if(rel.amount==null) continue; // legacy string release without snapshotted amount
+
+      unlockedCount++;
+      const base=calcMonthBase(s, s.id, m);
+      const netBeforeSec=Math.round(base.netBeforeSec);
+      const sl=calcSlip(s.id, m);
+      const currentSec=sl?sl.secDed:0;
+      const maxPct=Math.max((s.security_pct||0)/100, 0.10);
+      const maxAllowed=Math.round(netBeforeSec*maxPct)+2;
+      const diff=netBeforeSec - rel.amount;
+      if(diff>=0 && diff<=maxAllowed){
+        const mismatch=Math.abs(diff - currentSec)>1;
+        if(mismatch) hasMismatch=true;
+        recoveredSum+=diff;
+        const item={
+          staffId:s.id, month:m, relAmt:rel.amount, netBeforeSec,
+          currentSec, inferredSec:diff, mismatch, pct:(s.security_pct>0?s.security_pct:10),
+        };
+        staffMonths.push(item);
+        lockableAll.push(item);
+      }
+    }
+
+    if(hasMismatch){
+      const curPaid=s.security_paid||0;
+      const unreleasedSum=unreleasedEst.reduce((a,x)=>a+x.estSec, 0);
+      const looksCumulative=curPaid>0 && curPaid>=recoveredSum;
+      const suggestWithoutUnreleased=looksCumulative?Math.max(0, curPaid-recoveredSum):curPaid;
+      const suggestWithUnreleased=looksCumulative?Math.max(0, curPaid-recoveredSum-unreleasedSum):curPaid;
+      const defaultIncludeUnreleased=looksCumulative && unreleasedSum>0 && curPaid>=(recoveredSum+unreleasedSum);
+      mismatches.push({
+        staff:s, months:staffMonths, unreleasedEst,
+        recoveredSum, unreleasedSum, curPaid, looksCumulative,
+        suggestWithoutUnreleased, suggestWithUnreleased, defaultIncludeUnreleased,
+      });
+    }
+  }
+  return {mismatches, lockableAll, unlockedCount};
+}
+function securityRecoveryBannerHTML(){
+  if(!canRecoverSecurity()) return '';
+  const {mismatches, unlockedCount}=analyzeSecurityRecovery();
+  if(mismatches.length){
+    const names=mismatches.map(x=>x.staff.name).join(', ');
+    return `<div class="alert aw" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px">
+      <div style="display:flex;align-items:flex-start;gap:8px;flex:1;min-width:220px">
+        <i class="ti ti-alert-triangle" style="margin-top:2px"></i>
+        <span><b>Past Security History Mismatch Detected</b> for <b>${names}</b> — saved release amounts from earlier months show security deductions that were erased/changed by later edits.</span>
+      </div>
+      <button class="btn bgr bsm" onclick="openModal('recover_security')"><i class="ti ti-history"></i> Review &amp; Restore History</button>
+    </div>`;
+  }
+  if(unlockedCount>0){
+    return `<div class="alert ai" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px;font-size:11px">
+      <span><i class="ti ti-lock-open"></i> <b>${unlockedCount}</b> previously released salary record${unlockedCount===1?'':'s'} are not locked yet. Lock them so future security or salary edits can never alter past history.</span>
+      <button class="btn bou bsm" onclick="openModal('recover_security')"><i class="ti ti-lock"></i> Lock Released History</button>
+    </div>`;
+  }
+  return '';
+}
+
 // STAFF RECORDS — admin: full edit + security total + increment. director: view only.
 function pgStaffMgmt(){
   const staff=getStaffOnly().filter(s=>!hasLeft(s));
   const isAdmin=isAdminLike();
   const ed=isAdmin&&canEdit('staff_mgmt'); // can make changes
-  return `<div class="card">
+  const nowM=new Date().toISOString().slice(0,7);
+  return `${securityRecoveryBannerHTML()}<div class="card">
     <div class="ct"><i class="ti ti-id-badge-2"></i> Staff Records
       ${ed?`<button class="btn bb bsm" style="margin-left:auto" onclick="openModal('add_staff')"><i class="ti ti-plus"></i> Add Staff</button>`:''}
     </div>
@@ -1982,7 +2119,8 @@ function pgStaffMgmt(){
       if(!rows.length) return [];
       return [secHeaderRow(sec, 9+(ed?1:0)),
         ...rows.map(s=>{
-      const secTotal = calcTotalSecurityDeducted(s.id);
+      const secSum = getSecuritySummary(s.id, nowM);
+      const secTotal = secSum.deducted;
       const nextIncr = getNextIncrementDate(s);
       const ist = incrStatus(nextIncr);
       const isManualIncr = !!s.increment_date;
@@ -1992,13 +2130,12 @@ function pgStaffMgmt(){
         <td style="color:var(--text2)">${s.designation}</td>
         <td style="white-space:nowrap">Rs${(s.salary||0).toLocaleString()}${s.last_increment?` <span class="badge bg" title="Incremented to Rs${(s.last_increment.to||0).toLocaleString()} effective ${fmtMonthLabel(s.last_increment.month)} (${s.last_increment.type==='amt'?'+Rs'+(s.last_increment.value||0).toLocaleString():'+'+(s.last_increment.value||0)+'%'})"><i class="ti ti-trending-up"></i></span>`:''}</td>
         <td class="tm" style="white-space:nowrap">${fmtJoined(s)}</td>
-        <td style="text-align:center">${s.security
+        <td style="text-align:center">${(secSum.secOn || secTotal>0)
           ? (() => {
-              const tot=calcTotalSecurityDeducted(s.id);
-              const pct0=!(s.security_pct>0);
-              if(pct0) return `<span class="badge bg" title="Prepaid security — no monthly deduction">Rs${tot.toLocaleString()} ✓ Done</span>`;
-              const done=tot>=(s.salary||0);
-              return `<span class="badge ${done?'bg':'by'}">${s.security_pct}%${done?' ✓ Done':''}</span>`;
+              if(secSum.prepaid) return `<span class="badge bg" title="Prepaid security — no monthly deduction">Rs${secTotal.toLocaleString()} ✓ Done</span>`;
+              const stopNote=s.security_stop_month?` title="Stopped from ${fmtMonthLabel(s.security_stop_month)}"`:'';
+              const pctLbl=(s.security_pct>0)?`${s.security_pct}%`:'Hist.';
+              return `<span class="badge ${secSum.done?'bg':'by'}"${stopNote}>${pctLbl}${secSum.done?' ✓ Done':''}</span>`;
             })()
           : (s.security_docs?`<span class="badge bb" title="Security documents submitted in lieu of a cash deduction"><i class="ti ti-file-check"></i> Docs</span>`:'—')}</td>
         <td style="font-weight:600;color:${secTotal>0?'#f87171':'var(--text4)'}">
@@ -2382,7 +2519,7 @@ function pgSalarySheet(){
   const mLabel=fmtMonthLabel(m);
   const temps=(DB.monthly_additions||{})[m]||[];
   const canAdd=isAdmin||isDir;
-  return `${adminDelegateCard()}<div class="card">
+  return `${securityRecoveryBannerHTML()}${adminDelegateCard()}<div class="card">
     <div class="ct"><i class="ti ti-calculator"></i> Salary Sheet
       ${monthPicker(m,{nav:true,style:'width:160px;margin-left:auto'})}
     </div>
@@ -2641,7 +2778,7 @@ function pgApproveRelease(){
              : `<button class="btn bou bsm" onclick="delegateRelease('${m}','${s.id}')" title="Let Admin release this salary"><i class="ti ti-user-share"></i> Delegate</button>`}`}`;
   };
 
-  return recentIncrementsCard()+`<div class="card">
+  return `${securityRecoveryBannerHTML()}${recentIncrementsCard()}<div class="card">
     <div class="ct"><i class="ti ti-shield-check"></i> Salary Approval &amp; Release
       ${monthPicker(m,{nav:true,max:lastSheetMonth(),style:'width:160px;margin-left:auto'})}
     </div>
@@ -2822,15 +2959,17 @@ function pgMyHome(){
   const pend=sl?Math.max(0,sl.net-relAmt):0;
   const signed=released?receiptDate(m,u.id):null;
 
-  // Security deposit progress (cap = 1× current basic salary)
-  const secOn=!!st.security;
-  const secDocs=!!st.security_docs;                     // security documents submitted (can co-exist with a cash deposit)
-  const prepaid=secOn && !(st.security_pct>0);          // fixed/prepaid security
-  const secTarget=st.salary||0;
-  const secDeducted=calcTotalSecurityDeducted(u.id);
-  const secRemaining=prepaid?0:Math.max(0,secTarget-secDeducted);
-  const secPctDone=prepaid?100:(secTarget>0?Math.min(100,Math.round(secDeducted/secTarget*100)):0);
-  const secDone=secOn && secRemaining<=0;
+  // Security deposit progress (uses unified helper so stop-month & locked history match Staff Records)
+  const asOfMonth=[nowM, lastSheetMonth()].filter(Boolean).sort().pop()||m;
+  const secSum=getSecuritySummary(u.id, asOfMonth);
+  const secOn=secSum.secOn || secSum.deducted>0;
+  const secDocs=secSum.secDocs;
+  const prepaid=secSum.prepaid;
+  const secTarget=secSum.target;
+  const secDeducted=secSum.deducted;
+  const secRemaining=secSum.remaining;
+  const secPctDone=secSum.pctDone;
+  const secDone=secSum.done;
 
   // Leave balance + this-month attendance
   const bal=getLeaveBalance(u.id,year);
@@ -2905,11 +3044,11 @@ function pgMyHome(){
        `:`<div class="alert ai" style="margin-bottom:0"><i class="ti ti-info-circle"></i> No security deposit applies to your salary.</div>`):
        prepaid?`
         <div style="display:flex;align-items:flex-end;justify-content:space-between;margin-bottom:8px">
-          <div><div style="font-size:26px;font-weight:800;color:#34d399">Rs${(st.security_paid||0).toLocaleString()}</div><div class="tm">security deposit on file</div></div>
+          <div><div style="font-size:26px;font-weight:800;color:#34d399">Rs${secDeducted.toLocaleString()}</div><div class="tm">security deposit on file</div></div>
           <span class="badge bg"><i class="ti ti-circle-check"></i> ${secDocs?'Paid':'Completed'}</span>
         </div>
         <div class="pbar" style="margin:6px 0 14px"><div style="width:100%"></div></div>
-        <div class="sr"><span style="color:var(--text2)">Security deposit</span><span>Rs${(st.security_paid||0).toLocaleString()}</span></div>
+        <div class="sr"><span style="color:var(--text2)">Security deposit</span><span>Rs${secDeducted.toLocaleString()}</span></div>
         <div class="sr"><span style="color:var(--text2)">Monthly deduction</span><span style="color:#34d399">None</span></div>
         ${secDocs?`<div class="sr"><span style="color:var(--text2)">Security documents</span><span class="badge bb"><i class="ti ti-file-check"></i> Submitted</span></div>`:''}
         <div class="tm" style="margin-top:8px"><i class="ti ti-info-circle"></i> ${secDocs?'Security amount paid and documents submitted — nothing is deducted from your monthly salary.':'Security is fully secured — nothing is deducted from your monthly salary.'}</div>
@@ -2923,6 +3062,7 @@ function pgMyHome(){
         <div class="sr"><span style="color:var(--text2)">Deducted so far</span><span style="color:#34d399">Rs${secDeducted.toLocaleString()}</span></div>
         <div class="sr"><span style="color:var(--text2)">Remaining to deduct</span><span style="color:${secDone?'#34d399':'#fb923c'};font-weight:700">${secDone?'Rs0 — Complete':'Rs'+secRemaining.toLocaleString()}</span></div>
         ${secDocs?`<div class="sr"><span style="color:var(--text2)">Security documents</span><span class="badge bb"><i class="ti ti-file-check"></i> Submitted</span></div>`:''}
+        ${secDone&&st.security_stop_month?`<div class="tm" style="margin-top:8px"><i class="ti ti-info-circle"></i> Security completed from ${fmtMonthLabel(st.security_stop_month)} — no further monthly deductions.</div>`:''}
         ${st.security_pct>0&&!secDone?`<div class="tm" style="margin-top:8px"><i class="ti ti-info-circle"></i> Deducted at ${st.security_pct}% of net salary each month until complete.</div>`:''}
        `}
     </div>
@@ -3354,7 +3494,7 @@ function pgDataArchive(){
   const years=allDataYears();
   const staff=getStaffOnly();
   const yearOpts=years.map(y=>`<option value="${y}">${y}</option>`).join('');
-  return `<div class="card">
+  return `${securityRecoveryBannerHTML()}<div class="card">
     <div class="ct"><i class="ti ti-download"></i> Download / Archive Records</div>
     <div class="alert ai" style="font-size:11px"><i class="ti ti-info-circle"></i> Generate a printable PDF with the full salary breakdown, attendance, release status and the actual signature images. Use your browser's <b>Save as PDF</b> in the print dialog. Archive a period as PDF before deleting it to free storage.</div>
     <label class="lbl">What to export</label>
@@ -4084,7 +4224,8 @@ function renderModal(){
       </select></div>
       <div><label class="lbl">Security % <span style="color:var(--text4);font-size:10px">(0 = disabled)</span></label><input id="m_sec2" type="number" min="0" max="100" class="inp" placeholder="0" value="0"></div>
     </div>
-    <div><label class="lbl">Security Already Deducted (Rs) <span style="color:var(--text4);font-size:10px">(if partly deducted before joining the portal — counts toward the 1× cap so it won't deduct twice)</span></label><input id="m_sec_paid" type="number" min="0" class="inp" placeholder="0" value="0" style="margin-bottom:4px"></div>
+    <div><label class="lbl">Security Already Deducted (Rs) <span style="color:var(--text4);font-size:10px">(pre-portal only — amount deducted before this portal launched, NOT monthly portal deductions)</span></label><input id="m_sec_paid" type="number" min="0" class="inp" placeholder="0" value="0" style="margin-bottom:6px"></div>
+    <div style="margin-bottom:6px"><label class="lbl">Security Completed / Stop From <span style="color:var(--text4);font-size:10px">(optional — stops deductions from this month onward without changing past months)</span></label><div style="display:flex;gap:6px;align-items:center"><div style="flex:1">${monthPicker('',{id:'m_sec_stop',style:'width:100%',placeholder:'Optional — keep deducting'})}</div><button type="button" class="btn bou bsm" onclick="clearMonthPicker('m_sec_stop','Optional — keep deducting')" title="Clear stop month">Clear</button></div></div>
     <label style="display:flex;align-items:center;gap:8px;margin:2px 0 6px;cursor:pointer"><input type="checkbox" id="m_sec_docs" style="width:16px;height:16px"><span>Security documents submitted <span style="color:var(--text4);font-size:10px">(in lieu of a cash security deduction — staff sees status "Documents Submitted")</span></span></label>
     <div id="mq_box" style="display:none">
       <div class="frow">
@@ -4127,7 +4268,8 @@ function renderModal(){
       <div><label class="lbl">Join Date</label>${datePicker(s.join_date||'',{id:'m_join_full',style:'width:100%'})}</div>
       <div><label class="lbl">Security % <span style="color:var(--text4);font-size:10px">(0 = disabled)</span></label><input id="m_sec2" type="number" min="0" max="100" class="inp" value="${s.security_pct||0}"></div>
     </div>
-    <div><label class="lbl">Security Already Deducted (Rs) <span style="color:var(--text4);font-size:10px">(amount deducted before the portal — counts toward the 1× cap so it won't deduct twice)</span></label><input id="m_sec_paid" type="number" min="0" class="inp" value="${s.security_paid||0}" placeholder="0" style="margin-bottom:6px"></div>
+    <div><label class="lbl">Security Already Deducted (Rs) <span style="color:var(--text4);font-size:10px">(pre-portal only — amount deducted before this portal launched, NOT monthly portal deductions)</span></label><input id="m_sec_paid" type="number" min="0" class="inp" value="${s.security_paid||0}" placeholder="0" style="margin-bottom:6px"></div>
+    <div style="margin-bottom:8px"><label class="lbl">Security Completed / Stop From <span style="color:var(--text4);font-size:10px">(optional — stops deductions from this month onward without changing past months)</span></label><div style="display:flex;gap:6px;align-items:center"><div style="flex:1">${monthPicker(s.security_stop_month||'',{id:'m_sec_stop',style:'width:100%',placeholder:'Optional — keep deducting'})}</div><button type="button" class="btn bou bsm" onclick="clearMonthPicker('m_sec_stop','Optional — keep deducting')" title="Clear stop month">Clear</button></div></div>
     <label style="display:flex;align-items:center;gap:8px;margin:2px 0 10px;cursor:pointer"><input type="checkbox" id="m_sec_docs" ${s.security_docs?'checked':''} style="width:16px;height:16px"><span>Security documents submitted <span style="color:var(--text4);font-size:10px">(in lieu of a cash security deduction — staff sees status "Documents Submitted")</span></span></label>
     <div><label class="lbl">Leave Quota</label><select id="m_quota_mode" class="inp" style="margin-bottom:10px" onchange="document.getElementById('mq_box').style.display=this.value==='manual'?'block':'none'">
       <option value="auto"${!isManual?' selected':''}>Auto (from join month)</option>
@@ -4394,7 +4536,78 @@ function renderModal(){
     }
   }
 
-  return `<div class="modal-ov" onclick="if(event.target===this)closeModal()"><div class="modal">${c}</div></div>`;
+  if(type==='recover_security'){
+    const {mismatches, lockableAll, unlockedCount}=analyzeSecurityRecovery();
+    const otherUnlockCount=Math.max(0, unlockedCount - lockableAll.filter(x=>mismatches.some(m=>m.staff.id===x.staffId)).length);
+    c=`<div class="mt"><span style="display:flex;align-items:center;gap:8px"><i class="ti ti-history" style="color:#fbbf24"></i> Restore &amp; Lock Security History</span> <button class="xbtn" onclick="closeModal()">×</button></div>
+    ${mismatches.length?`
+      <div class="alert ai" style="font-size:11px;margin-bottom:12px"><i class="ti ti-info-circle"></i>
+        <span>These past deductions were recovered directly from the <b>saved released salary amounts</b> (<code>staff_releases</code>). Restoring and locking them prevents any later salary or security edits from rewriting past months.</span>
+      </div>
+      ${mismatches.map(item=>{
+        const s=item.staff;
+        const initPaid=item.defaultIncludeUnreleased?item.suggestWithUnreleased:item.suggestWithoutUnreleased;
+        const stopOpts=[];
+        item.unreleasedEst.forEach(u=>{
+          stopOpts.push({val:u.month, lbl:`Complete & stop from ${fmtMonthLabel(u.month)} (Rs0 in ${fmtMonthLabel(u.month)})`});
+        });
+        const lastM=(item.unreleasedEst.length?item.unreleasedEst[item.unreleasedEst.length-1].month:(item.months.length?item.months[item.months.length-1].month:''));
+        if(lastM){
+          const nm=nextMonth(lastM);
+          stopOpts.push({val:nm, lbl:`Complete & stop from ${fmtMonthLabel(nm)} (deduct ${fmtMonthLabel(lastM)}, stop ${fmtMonthLabel(nm)})`});
+        }
+        return `<div style="border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:12px;background:var(--surface2)">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+            <div><b>${s.name}</b> <span class="tm" style="font-size:11px">· ${s.section} · Current Salary Rs${(s.salary||0).toLocaleString()}</span></div>
+            <span class="badge by">Recovered sum: Rs${item.recoveredSum.toLocaleString()}</span>
+          </div>
+          <div style="overflow-x:auto"><table style="width:100%;font-size:12px;margin-bottom:10px"><thead><tr>
+            <th>Month</th><th style="text-align:right">Released Net</th><th style="text-align:right">Current Sec.</th><th style="text-align:right">Recovered Sec.</th><th style="text-align:right">Recovered Net</th>
+          </tr></thead><tbody>
+          ${item.months.map(r=>`<tr${r.mismatch?' style="background:#f59e0b14"':''}>
+            <td style="white-space:nowrap">${fmtMonthLabel(r.month)}</td>
+            <td style="text-align:right">Rs${r.relAmt.toLocaleString()}</td>
+            <td style="text-align:right;color:${r.mismatch?'#f87171':'var(--text3)'}">-Rs${r.currentSec.toLocaleString()}</td>
+            <td style="text-align:right;color:#34d399;font-weight:700">-Rs${r.inferredSec.toLocaleString()}</td>
+            <td style="text-align:right;font-weight:600">Rs${(r.netBeforeSec-r.inferredSec).toLocaleString()}</td>
+          </tr>`).join('')}
+          </tbody></table></div>
+          <div style="background:var(--inset);border-radius:8px;padding:10px;font-size:12px">
+            <div class="tm" style="margin-bottom:6px">Current <b>Security Already Deducted (Rs)</b> on file: <b style="color:var(--text)">Rs${item.curPaid.toLocaleString()}</b></div>
+            ${item.looksCumulative && item.unreleasedEst.length?`
+              <label style="display:flex;align-items:flex-start;gap:8px;margin-bottom:8px;cursor:pointer">
+                <input type="checkbox" id="rec_inc_${s.id}" ${item.defaultIncludeUnreleased?'checked':''} onchange="recToggleInc('${s.id}',${item.suggestWithUnreleased},${item.suggestWithoutUnreleased})" style="margin-top:2px;width:15px;height:15px">
+                <span>My Rs${item.curPaid.toLocaleString()} entry already included unreleased ${item.unreleasedEst.map(u=>`${fmtMonthLabel(u.month)} (~Rs${u.estSec.toLocaleString()})`).join(', ')}</span>
+              </label>`:''}
+            <div class="frow" style="margin-bottom:0">
+              <div>
+                <label class="lbl">Restored Pre-Portal Security (Rs)</label>
+                <input id="rec_paid_${s.id}" type="number" min="0" class="inp" value="${initPaid}">
+              </div>
+              <div>
+                <label class="lbl">Security Stop / Completed From</label>
+                <select id="rec_stop_${s.id}" class="inp">
+                  <option value="">Keep deducting normally</option>
+                  ${stopOpts.map(o=>`<option value="${o.val}"${s.security_stop_month===o.val?' selected':''}>${o.lbl}</option>`).join('')}
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>`;
+      }).join('')}
+      ${otherUnlockCount>0?`<label style="display:flex;align-items:center;gap:8px;margin:4px 0 12px;cursor:pointer;font-size:12px">
+        <input type="checkbox" id="rec_lock_others" checked style="width:16px;height:16px">
+        <span>Also lock ${otherUnlockCount} other already-released salary record${otherUnlockCount===1?'':'s'} across all staff</span>
+      </label>`:''}
+      <button class="btn bgr" style="width:100%;padding:11px" onclick="applySecurityRecovery()"><i class="ti ti-check"></i> Restore History &amp; Lock Released Months</button>
+    `:`
+      <div class="alert ai" style="font-size:12px"><i class="ti ti-lock"></i> All <b>${unlockedCount}</b> previously released salary record${unlockedCount===1?'':'s'} match their current calculations. Lock them now so future edits to salary or security settings can never alter past months?</div>
+      <input type="hidden" id="rec_lock_others" value="1">
+      <button class="btn bgr" style="width:100%;padding:11px" onclick="applySecurityRecovery()"><i class="ti ti-lock"></i> Lock All ${unlockedCount} Released Months</button>
+    `}`;
+  }
+
+  return `<div class="modal-ov" onclick="if(event.target===this)closeModal()"><div class="modal"${type==='recover_security'?' style="max-width:680px"':''}>${c}</div></div>`;
 }
 
 // ─── ACTIONS ──────────────────────────────────────────────────
@@ -4584,6 +4797,7 @@ async function addStaff(){
   const salary=parseInt(document.getElementById('m_sal').value)||0;
   const security_pct=Math.max(0,Math.min(100,parseFloat(document.getElementById('m_sec2').value)||0));
   const security_paid=Math.max(0,parseInt(document.getElementById('m_sec_paid').value)||0);
+  const security_stop_month=(document.getElementById('m_sec_stop')&&document.getElementById('m_sec_stop').value)||'';
   const security_docs=!!document.getElementById('m_sec_docs').checked; // documents submitted instead of cash security
   // Security is active with a monthly % OR a fixed prepaid amount (% = 0).
   const security=security_pct>0||security_paid>0;
@@ -4599,7 +4813,7 @@ async function addStaff(){
   if(!id||!name||!user||!pass){err.style.display='block';err.textContent='ID, Name, Username & Password required';return;}
   if(DB.staff_users.find(s=>s.id===id)){err.style.display='block';err.textContent='Staff ID exists';return;}
   if(getAllUsers().find(u=>u.username===user)){err.style.display='block';err.textContent='Username taken';return;}
-  DB.staff_users.push({id,username:user,password:pass,role:'staff',name,section,designation,salary,security,security_pct,security_paid,security_docs,join_month,join_date,quota_mode,annual_quota,sick_quota,bank_name,account_title,account_no,increment_date:null,salary_history:[{from:join_month||'2000-01',salary}]});
+  DB.staff_users.push({id,username:user,password:pass,role:'staff',name,section,designation,salary,security,security_pct,security_paid,security_stop_month,security_docs,join_month,join_date,quota_mode,annual_quota,sick_quota,bank_name,account_title,account_no,increment_date:null,salary_history:[{from:join_month||'2000-01',salary}]});
   await saveField('staff_users');closeModal();
 }
 
@@ -4620,6 +4834,7 @@ async function editStaff(id){
     // Active with a monthly % OR a fixed prepaid amount (% = 0).
     security:(parseFloat(document.getElementById('m_sec2').value)>0)||(parseInt(document.getElementById('m_sec_paid').value)>0),
     security_paid:Math.max(0,parseInt(document.getElementById('m_sec_paid').value)||0),
+    security_stop_month:(document.getElementById('m_sec_stop')&&document.getElementById('m_sec_stop').value)||'',
     security_docs:!!document.getElementById('m_sec_docs').checked, // documents submitted instead of cash security
 
     join_date:document.getElementById('m_join_full').value||'',
@@ -4777,7 +4992,11 @@ async function genSheet(m){
     : 'Generate the salary sheet for '+fmtMonthLabel(m)+'?\n\nThis processes deductions (including security) for this month.';
   if(!await confirmDialog(msg)) return;
   if(!DB.salary_sheets[m]) DB.salary_sheets[m]={};
-  staffInMonth(m).forEach(s=>{DB.salary_sheets[m][s.id]=true;}); // skip anyone who left before this month
+  staffInMonth(m).forEach(s=>{
+    const cur=DB.salary_sheets[m][s.id];
+    if(cur && typeof cur==='object' && cur.locked) return; // keep locked security snapshots intact
+    DB.salary_sheets[m][s.id]=true;
+  }); // skip anyone who left before this month
   await saveField('salary_sheets');R();
 }
 
@@ -5201,7 +5420,8 @@ async function releaseStaff(m,sid){
   DB.release_by[m][sid]=who;
   // delegation fulfilled — clear it
   if(DB.release_delegations[m]) delete DB.release_delegations[m][sid];
-  await saveField('staff_releases');await saveField('release_by');await saveField('release_delegations');R();
+  lockSheetSnapshot(m, sid, slR);
+  await saveField('salary_sheets');await saveField('staff_releases');await saveField('release_by');await saveField('release_delegations');R();
 }
 async function unreleaseStaff(m,sid){
   // Roll back only the most recent segment so an earlier release (e.g. a base amount)
@@ -5216,11 +5436,12 @@ async function unreleaseStaff(m,sid){
   } else {
     if(DB.staff_releases[m]) delete DB.staff_releases[m][sid];
     if(DB.release_by[m]) delete DB.release_by[m][sid];
+    unlockSheetSnapshot(m, sid);
   }
   // Undoing the release invalidates any signed receipt for this person.
   if(DB.receipts[m]) delete DB.receipts[m][sid];
   removeSigImage(m,sid);
-  await saveField('staff_releases');await saveField('release_by');await saveField('receipts');R();
+  await saveField('salary_sheets');await saveField('staff_releases');await saveField('release_by');await saveField('receipts');R();
 }
 // Admin undoes a release they made on a delegated salary. Reverses the release
 // and restores the delegation so the row returns to the pending list.
@@ -5241,11 +5462,12 @@ async function undoReleaseAdmin(m,sid){
   } else {
     if(DB.staff_releases[m]) delete DB.staff_releases[m][sid];
     if(DB.release_by[m]) delete DB.release_by[m][sid];
+    unlockSheetSnapshot(m, sid);
   }
   // The signed receipt covered the full released total — invalidate it after a rollback.
   if(DB.receipts[m]) delete DB.receipts[m][sid];
   removeSigImage(m,sid);
-  await saveField('staff_releases');await saveField('release_by');await saveField('receipts');await saveField('release_delegations');R();
+  await saveField('salary_sheets');await saveField('staff_releases');await saveField('release_by');await saveField('receipts');await saveField('release_delegations');R();
 }
 // Director delegates / takes back a single staff member's release to/from Admin.
 async function delegateRelease(m,sid){
@@ -5263,10 +5485,11 @@ async function unreleaseAll(m){
   if(!list.length) return;
   if(!await confirmDialog('Undo the salary release for all '+list.length+' released staff this month?')) return;
   if(DB.staff_releases[m]) list.forEach(s=>{delete DB.staff_releases[m][s.id];});
+  list.forEach(s=>unlockSheetSnapshot(m,s.id));
   // Undoing the release also clears their signed receipts.
   if(DB.receipts[m]) list.forEach(s=>{delete DB.receipts[m][s.id];});
   list.forEach(s=>removeSigImage(m,s.id));
-  await saveField('staff_releases');await saveField('receipts');R();
+  await saveField('salary_sheets');await saveField('staff_releases');await saveField('receipts');R();
 }
 async function releaseAllApproved(m){
   const allS=staffInMonth(m).concat((DB.monthly_additions||{})[m]||[]);
@@ -5276,8 +5499,8 @@ async function releaseAllApproved(m){
   if(!DB.staff_releases[m]) DB.staff_releases[m]={};
   if(!DB.release_by[m]) DB.release_by[m]={};
   const date=new Date().toLocaleDateString();
-  list.forEach(s=>{const sl=calcSlip(s.id,m);const amt=sl?sl.net:0;DB.staff_releases[m][s.id]={date, amount:amt, parts:[{by:'Director', amount:amt, date}]};DB.release_by[m][s.id]='Director';});
-  await saveField('staff_releases');await saveField('release_by');R();
+  list.forEach(s=>{const sl=calcSlip(s.id,m);const amt=sl?sl.net:0;DB.staff_releases[m][s.id]={date, amount:amt, parts:[{by:'Director', amount:amt, date}]};DB.release_by[m][s.id]='Director';lockSheetSnapshot(m,s.id,sl);});
+  await saveField('salary_sheets');await saveField('staff_releases');await saveField('release_by');R();
 }
 // Salary rose after release — release the outstanding difference. The stored
 // amount becomes the new total (no separate transfer line; it's summed).
@@ -5307,7 +5530,8 @@ async function releaseTopUp(m,sid){
   if(!DB.release_by[m]) DB.release_by[m]={};
   DB.release_by[m][sid]=who;
   if(DB.release_delegations[m]) delete DB.release_delegations[m][sid]; // delegation fulfilled
-  await saveField('staff_releases');await saveField('release_by');await saveField('release_delegations');
+  lockSheetSnapshot(m, sid, sl);
+  await saveField('salary_sheets');await saveField('staff_releases');await saveField('release_by');await saveField('release_delegations');
   toast('Released remaining Rs'+rem.toLocaleString()+'. Total released: Rs'+sl.net.toLocaleString()+'.','success');
   R();
 }
@@ -5352,11 +5576,65 @@ async function submitPartialRelease(sid,m){
   // Fully paid now ⇒ delegation fulfilled. Still a balance ⇒ leave delegation as-is
   // so the Director can hand the remainder to the Admin (or release it later).
   if(newTotal>=sl.net && DB.release_delegations[m]) delete DB.release_delegations[m][sid];
-  await saveField('staff_releases');await saveField('release_by');await saveField('release_delegations');
+  lockSheetSnapshot(m, sid, sl);
+  await saveField('salary_sheets');await saveField('staff_releases');await saveField('release_by');await saveField('release_delegations');
   closeModal();
   toast(newTotal>=sl.net
     ? 'Released Rs'+amount.toLocaleString()+'. Salary fully released.'
     : 'Released Rs'+amount.toLocaleString()+'. Remaining Rs'+(sl.net-newTotal).toLocaleString()+' still pending.','success');
+  R();
+}
+
+// ─── SECURITY HISTORY RECOVERY ACTIONS ────────────────────────
+function recToggleInc(sid, withUnreleased, withoutUnreleased){
+  const chk=document.getElementById('rec_inc_'+sid);
+  const inp=document.getElementById('rec_paid_'+sid);
+  if(chk && inp) inp.value=chk.checked?withUnreleased:withoutUnreleased;
+}
+async function applySecurityRecovery(){
+  const {mismatches, lockableAll}=analyzeSecurityRecovery();
+  const mismatchIds=new Set(mismatches.map(x=>x.staff.id));
+  const lockOthersEl=document.getElementById('rec_lock_others');
+  const lockOthers=lockOthersEl?(lockOthersEl.type==='checkbox'?lockOthersEl.checked:true):false;
+
+  // 1. Apply corrected pre-portal security_paid + optional stop month for mismatched staff.
+  for(const item of mismatches){
+    const st=DB.staff_users.find(s=>s.id===item.staff.id); if(!st) continue;
+    const paidEl=document.getElementById('rec_paid_'+st.id);
+    const stopEl=document.getElementById('rec_stop_'+st.id);
+    if(paidEl) st.security_paid=Math.max(0, parseInt(paidEl.value)||0);
+    if(stopEl && stopEl.value!==undefined) st.security_stop_month=stopEl.value||'';
+    st.security=(st.security_pct>0)||(st.security_paid>0);
+  }
+
+  // 2. Lock all recovered months for mismatched staff (using their updated pre-portal balance).
+  for(const item of mismatches){
+    const st=DB.staff_users.find(s=>s.id===item.staff.id); if(!st) continue;
+    let running=st.security_paid||0;
+    for(const r of item.months){
+      running+=r.inferredSec;
+      const cap=salaryForMonth(st, r.month);
+      const secCompleted=cap>0 && running>=cap-0.5;
+      lockSheetSnapshot(r.month, st.id, {secDed:r.inferredSec, secPct:r.pct, secCompleted});
+    }
+  }
+
+  // 3. Optionally lock all other unlocked released months across other staff.
+  if(lockOthers){
+    const otherStaffIds=[...new Set(lockableAll.filter(x=>!mismatchIds.has(x.staffId)).map(x=>x.staffId))];
+    for(const sid of otherStaffIds){
+      const rows=lockableAll.filter(x=>x.staffId===sid).sort((a,b)=>a.month.localeCompare(b.month));
+      for(const r of rows){
+        const sl=calcSlip(sid, r.month);
+        lockSheetSnapshot(r.month, sid, sl||{secDed:r.inferredSec, secPct:r.pct, secCompleted:false});
+      }
+    }
+  }
+
+  await saveField('salary_sheets');
+  if(mismatches.length) await saveField('staff_users');
+  closeModal();
+  toast(mismatches.length?'Past security history restored and released months locked!':'Released months locked successfully!','success');
   R();
 }
 
