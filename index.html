@@ -822,9 +822,7 @@ function calcMonthBase(st, staffId, month){
 function calcSecurityTimeline(st, includeMonth){
   const byMonth={};
   if(!st||st.role!=='staff') return {byMonth, total:0, completed:false, hasLocked:false};
-  const monthSet=new Set(
-    Object.keys(DB.salary_sheets||{}).filter(m=>(DB.salary_sheets[m]||{})[st.id])
-  );
+  const monthSet=new Set(staffIssuedMonths(st.id));
   if(includeMonth) monthSet.add(includeMonth);
   const months=[...monthSet].sort();
 
@@ -912,8 +910,7 @@ function calcTotalSecurityDeducted(staffId){
   if(!st) return 0;
   const tl=calcSecurityTimeline(st);
   let total=st.security_paid||0;
-  Object.keys(DB.salary_sheets||{})
-    .filter(m=>(DB.salary_sheets[m]||{})[staffId])
+  staffIssuedMonths(staffId)
     .forEach(m=>{ const r=tl.byMonth[m]; if(r && r.secDed) total+=r.secDed; });
   const cap=st.salary||0;
   // Clamp tiny rounding overshoot (e.g. 1-2 Rs) when not exceeding via manual opening balance/locked rows.
@@ -1789,8 +1786,8 @@ function renderPage(){
 // ─── PAGES ────────────────────────────────────────────────────
 // Latest month that has a generated salary sheet (for dashboard overview).
 function latestSheetMonth(){
-  const months=Object.keys(DB.salary_sheets||{}).filter(m=>Object.keys(DB.salary_sheets[m]||{}).length>0).sort().reverse();
-  return months[0]||null;
+  const months=monthsWithSheets();
+  return months.length?months[months.length-1]:null;
 }
 function pgDashboard(){
   const m=latestSheetMonth()||APP.month,r=APP.user.role;
@@ -1798,7 +1795,7 @@ function pgDashboard(){
   const temps=DB.monthly_additions?.[m]||[];
   const ap=apStatus(m);
   const hasAtt=Object.keys(DB.attendance[m]||{}).length>0;
-  const hasSheet=Object.keys(DB.salary_sheets[m]||{}).length>0;
+  const hasSheet=sheetGenerated(m);
   const allStaff=m=>{const s=staffInMonth(m),t=DB.monthly_additions?.[m]||[];return s.concat(t);};
   const relCount=allStaff(m).filter(s=>staffReleased(m,s.id)).length;
   const totalStaffCount=allStaff(m).length;
@@ -1883,7 +1880,7 @@ function pgDashboard(){
 function approverCard(){
   const m=APP.month,r=APP.user.role;
   const myAp=(DB.approvals[m]||{})[r];
-  const hasSheet=Object.keys(DB.salary_sheets[m]||{}).length>0;
+  const hasSheet=sheetGenerated(m);
   return `<div class="card">
     <div class="ct"><i class="ti ti-check-circle"></i> My Approval — ${m}</div>
     ${myAp?`<div class="alert as"><i class="ti ti-check-circle"></i> Approved on ${myAp}</div>`:
@@ -2011,9 +2008,7 @@ function analyzeSecurityRecovery(){
   let unlockedCount=0;
 
   for(const s of staff){
-    const issuedMonths=Object.keys(DB.salary_sheets||{})
-      .filter(m=>(DB.salary_sheets[m]||{})[s.id])
-      .sort();
+    const issuedMonths=staffIssuedMonths(s.id);
     const staffMonths=[];
     const unreleasedEst=[];
     let recoveredSum=0;
@@ -2094,13 +2089,46 @@ function securityRecoveryBannerHTML(){
   return '';
 }
 
+// Detect active staff missing from already-generated salary sheets (e.g. added late).
+function findMissingSheetEntries(onlyMonth){
+  const allMs=monthsWithSheets();
+  const ms=onlyMonth?(sheetGenerated(onlyMonth)?[onlyMonth]:[]):allMs;
+  const firstM=allMs[0]||'';
+  const items=[];
+  for(const m of ms){
+    for(const s of staffInMonth(m)){
+      if(staffIssued(m, s.id)) continue; // already in salary_sheets or staff_releases
+      const hasAtt=!!((DB.attendance[m]||{})[s.id]);
+      const joinedDuringPortal=!!(s.join_month && (!firstM || s.join_month>=firstM));
+      items.push({staff:s, month:m, hasAtt, defaultChecked:hasAtt||joinedDuringPortal});
+    }
+  }
+  return items;
+}
+function missingSheetBannerHTML(onlyMonth){
+  if(!canRecoverSecurity()) return '';
+  const items=findMissingSheetEntries(onlyMonth);
+  const show=onlyMonth?items.length>0:items.some(x=>x.defaultChecked);
+  if(!show) return '';
+  const list=onlyMonth?items:items.filter(x=>x.defaultChecked);
+  const names=[...new Set(list.map(x=>x.staff.name))].slice(0,3).join(', ');
+  const more=[...new Set(list.map(x=>x.staff.name))].length>3?'…':'';
+  return `<div class="alert ai" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px;font-size:12px">
+    <div style="display:flex;align-items:flex-start;gap:8px;flex:1;min-width:220px">
+      <i class="ti ti-user-plus" style="margin-top:2px"></i>
+      <span><b>Missing Staff in Generated Sheets:</b> <b>${list.length}</b> active record${list.length===1?'':'s'} (e.g. <b>${names}${more}</b>) ${onlyMonth?'for '+fmtMonthLabel(onlyMonth)+' ':''}added after sheet generation are missing from PDF archives &amp; security totals.</span>
+    </div>
+    <button class="btn bb bsm" onclick="openModal('sync_missing_sheets','${onlyMonth||''}')"><i class="ti ti-refresh"></i> Review &amp; Sync</button>
+  </div>`;
+}
+
 // STAFF RECORDS — admin: full edit + security total + increment. director: view only.
 function pgStaffMgmt(){
   const staff=getStaffOnly().filter(s=>!hasLeft(s));
   const isAdmin=isAdminLike();
   const ed=isAdmin&&canEdit('staff_mgmt'); // can make changes
   const nowM=new Date().toISOString().slice(0,7);
-  return `${securityRecoveryBannerHTML()}<div class="card">
+  return `${securityRecoveryBannerHTML()}${missingSheetBannerHTML()}<div class="card">
     <div class="ct"><i class="ti ti-id-badge-2"></i> Staff Records
       ${ed?`<button class="btn bb bsm" style="margin-left:auto" onclick="openModal('add_staff')"><i class="ti ti-plus"></i> Add Staff</button>`:''}
     </div>
@@ -2518,11 +2546,11 @@ function pgSalarySheet(){
   const isAdmin=isAdminLike();
   const isDir=APP.user.role==='director';
   const canGenerate=isDir||(isAdmin&&canEdit('salary_sheet'));
-  const hasSheet=Object.keys(DB.salary_sheets[m]||{}).length>0;
+  const hasSheet=sheetGenerated(m);
   const mLabel=fmtMonthLabel(m);
   const temps=(DB.monthly_additions||{})[m]||[];
   const canAdd=isAdmin||isDir;
-  return `${securityRecoveryBannerHTML()}${adminDelegateCard()}<div class="card">
+  return `${securityRecoveryBannerHTML()}${missingSheetBannerHTML(m)}${adminDelegateCard()}<div class="card">
     <div class="ct"><i class="ti ti-calculator"></i> Salary Sheet
       ${monthPicker(m,{nav:true,style:'width:160px;margin-left:auto'})}
     </div>
@@ -2631,7 +2659,7 @@ function pgApprovals(){
       <div class="alert aw"><i class="ti ti-alert-triangle"></i> You are not assigned as an approver.</div></div>`;
   }
   const ap=apStatus(m);
-  const hasSheet=Object.keys(DB.salary_sheets[m]||{}).length>0;
+  const hasSheet=sheetGenerated(m);
   return `<div class="card">
     <div class="ct"><i class="ti ti-shield-check"></i> Salary Approvals
       ${monthPicker(m,{nav:true,max:lastSheetMonth(),style:'width:160px;margin-left:auto'})}
@@ -2980,9 +3008,9 @@ function pgMyHome(){
   const attEmpty=!Object.keys(att).length;
   const workingDays=att.days||daysInMonth(m);
 
-  // Year-to-date earnings (only months with a generated salary sheet)
+  // Year-to-date earnings (generated or released months)
   let yearNet=0,yearDed=0,yearSec=0,monthsProcessed=0;
-  Object.keys(DB.salary_sheets||{}).filter(mm=>mm.startsWith(year+'-')&&(DB.salary_sheets[mm]||{})[u.id]).sort().forEach(mm=>{
+  staffIssuedMonths(u.id).filter(mm=>mm.startsWith(year+'-')).forEach(mm=>{
     const s=calcSlip(u.id,mm); if(!s) return;
     yearNet+=s.net; yearDed+=s.deduction; yearSec+=s.secDed; monthsProcessed++;
   });
@@ -3346,9 +3374,9 @@ function allDataYears(){
   return [...set].sort().reverse();
 }
 function monthsInYear(y){ return allDataMonths().filter(m=>m.startsWith(y+'-')).sort(); }
-// A month "counts" for export only once its salary sheet has been generated
-// (issued). Stray attendance typed ahead for a future month does NOT qualify.
-function staffIssued(m,sid){ return !!((DB.salary_sheets[m]||{})[sid]); }
+// A month "counts" once its salary sheet was generated OR that person's salary was released.
+// Stray attendance typed ahead for a future month does NOT qualify.
+function staffIssued(m,sid){ return !!((DB.salary_sheets[m]||{})[sid] || staffReleased(m,sid)); }
 // A staff member's salary for a month is "ready" to show once the admin has generated
 // the sheet OR the salary has been released — never a phantom/un-processed month.
 function pendingSalariesCard(month){
@@ -3475,14 +3503,19 @@ function applyStaffDefaultMonth(user){
     if(lm) APP.month=lm;
   }
 }
-// Months that have a generated salary sheet for at least one staff member.
+// Months that have a generated salary sheet or at least one released staff salary.
 function monthsWithSheets(){
-  return Object.keys(DB.salary_sheets||{}).filter(m=>Object.keys(DB.salary_sheets[m]||{}).length).sort();
+  const set=new Set([
+    ...Object.keys(DB.salary_sheets||{}).filter(m=>Object.keys(DB.salary_sheets[m]||{}).length),
+    ...Object.keys(DB.staff_releases||{}).filter(m=>Object.keys(DB.staff_releases[m]||{}).length),
+  ]);
+  return [...set].sort();
 }
-// Has the admin generated a salary sheet for this month?
-function sheetGenerated(m){ return Object.keys(DB.salary_sheets[m]||{}).length>0; }
+function staffIssuedMonths(sid){ return monthsWithSheets().filter(m=>staffIssued(m,sid)); }
+// Has the admin generated a salary sheet (or released salaries) for this month?
+function sheetGenerated(m){ return Object.keys(DB.salary_sheets[m]||{}).length>0 || Object.keys(DB.staff_releases[m]||{}).length>0; }
 // Is a staff member's salary ready for a month (sheet generated OR salary released)?
-function salaryReady(sid, m){ return !!((DB.salary_sheets[m]||{})[sid] || staffReleased(m, sid)); }
+function salaryReady(sid, m){ return staffIssued(m, sid); }
 // Latest month with a generated salary sheet — caps the director's salary pages so
 // they can't open/approve/release a month the admin hasn't processed yet.
 function lastSheetMonth(){ const ms=monthsWithSheets(); return ms.length?ms[ms.length-1]:new Date().toISOString().slice(0,7); }
@@ -3497,7 +3530,7 @@ function pgDataArchive(){
   const years=allDataYears();
   const staff=getStaffOnly();
   const yearOpts=years.map(y=>`<option value="${y}">${y}</option>`).join('');
-  return `${securityRecoveryBannerHTML()}<div class="card">
+  return `${securityRecoveryBannerHTML()}${missingSheetBannerHTML()}<div class="card">
     <div class="ct"><i class="ti ti-download"></i> Download / Archive Records</div>
     <div class="alert ai" style="font-size:11px"><i class="ti ti-info-circle"></i> Generate a printable PDF with the full salary breakdown, attendance, release status and the actual signature images. Use your browser's <b>Save as PDF</b> in the print dialog. Archive a period as PDF before deleting it to free storage.</div>
     <label class="lbl">What to export</label>
@@ -3564,7 +3597,7 @@ function pgDataArchive(){
     ${months.length?`<div style="overflow-x:auto"><table style="min-width:480px"><thead><tr><th>Month</th><th>Salary records</th><th>Attendance</th><th>Temp Staff</th><th>Signed receipts</th></tr></thead><tbody>
       ${months.map(m=>`<tr>
         <td style="white-space:nowrap">${fmtMonthLabel(m)}</td>
-        <td>${Object.keys(DB.salary_sheets[m]||{}).length}</td>
+        <td>${new Set([...Object.keys(DB.salary_sheets[m]||{}), ...Object.keys(DB.staff_releases[m]||{})]).size}</td>
         <td>${Object.keys(DB.attendance[m]||{}).length}</td>
         <td>${((DB.monthly_additions||{})[m]||[]).length}</td>
         <td>${Object.keys(DB.receipts[m]||{}).length}</td>
@@ -3664,17 +3697,17 @@ async function generateArchive(){
   if(scope==='month'){
     const m=(document.getElementById('arc_month')||{}).value;
     if(!m){toast('Please pick a month.','warn');return;}
-    const hasRegSheets=Object.keys(DB.salary_sheets[m]||{}).length>0;
+    const hasRegSheets=sheetGenerated(m);
     const hasTempStaff=((DB.monthly_additions||{})[m]||[]).length>0;
     if(!hasRegSheets && !hasTempStaff){toast('No salary records or temporary staff found for '+fmtMonthLabel(m)+'.','warn');return;}
     months=[m]; title='Salary & Attendance — '+fmtMonthLabel(m);
   } else if(scope==='year'){
     const y=document.getElementById('arc_year').value;
-    months=monthsInYear(y).filter(m=>Object.keys(DB.salary_sheets[m]||{}).length || ((DB.monthly_additions||{})[m]||[]).length);
+    months=monthsInYear(y).filter(m=>sheetGenerated(m) || ((DB.monthly_additions||{})[m]||[]).length);
     if(!months.length){toast('No salary records found in '+y+'.','warn');return;}
     title='Salary & Attendance — Year '+y;
   } else if(scope==='all'){
-    months=allDataMonths().filter(m=>Object.keys(DB.salary_sheets[m]||{}).length || ((DB.monthly_additions||{})[m]||[]).length).sort();
+    months=allDataMonths().filter(m=>sheetGenerated(m) || ((DB.monthly_additions||{})[m]||[]).length).sort();
     if(!months.length){toast('No salary sheets or temporary records have been generated yet.','warn');return;}
     title='Complete Salary History — '+fmtMonthLabel(months[0])+' to '+fmtMonthLabel(months[months.length-1]);
   } else {
@@ -4457,7 +4490,7 @@ function renderModal(){
   if(type==='year_breakdown'){
     const [sid,yr]=(data||'').split('|');
     const st=DB.staff_users.find(x=>x.id===sid)||{};
-    const months=Object.keys(DB.salary_sheets||{}).filter(mm=>mm.startsWith(yr+'-')&&(DB.salary_sheets[mm]||{})[sid]).sort();
+    const months=staffIssuedMonths(sid).filter(mm=>mm.startsWith(yr+'-'));
     let tN=0,tD=0,tS=0;
     const rows=months.map(mm=>{
       const s=calcSlip(sid,mm); if(!s) return '';
@@ -4610,7 +4643,31 @@ function renderModal(){
     `}`;
   }
 
-  return `<div class="modal-ov" onclick="if(event.target===this)closeModal()"><div class="modal"${type==='recover_security'?' style="max-width:680px"':''}>${c}</div></div>`;
+  if(type==='sync_missing_sheets'){
+    const onlyMonth=data||'';
+    const items=findMissingSheetEntries(onlyMonth);
+    c=`<div class="mt"><span style="display:flex;align-items:center;gap:8px"><i class="ti ti-user-plus" style="color:#60a5fa"></i> Sync Missing Staff to Salary Sheets</span> <button class="xbtn" onclick="closeModal()">×</button></div>
+    <div class="alert ai" style="font-size:11px;margin-bottom:12px"><i class="ti ti-info-circle"></i>
+      <span>These active staff members were added after the salary sheet for that month was generated. Check the entries you want to include so they appear in <b>PDF Archives</b> and <b>Total Sec. Ded.</b></span>
+    </div>
+    ${items.length?`
+      <div style="max-height:320px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:6px 8px;margin-bottom:12px">
+        ${items.map(it=>`<label style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 4px;border-bottom:1px solid var(--border-soft);cursor:pointer;font-size:12px">
+          <span style="display:flex;align-items:center;gap:8px">
+            <input type="checkbox" class="sync-ms-chk" value="${it.month}|${it.staff.id}" ${it.defaultChecked?'checked':''} style="width:15px;height:15px">
+            <span><b>${it.staff.name}</b> <span class="tm">(${it.staff.section} · Joined ${fmtJoined(it.staff)})</span></span>
+          </span>
+          <span style="display:flex;align-items:center;gap:6px;white-space:nowrap">
+            ${it.hasAtt?'<span class="badge bg" style="font-size:9px">Attendance</span>':''}
+            <span class="badge bb" style="font-size:10px">${fmtMonthLabel(it.month)}</span>
+          </span>
+        </label>`).join('')}
+      </div>
+      <button class="btn bgr" style="width:100%;padding:11px" onclick="applyMissingSheetSync()"><i class="ti ti-check"></i> Sync Selected to Salary Sheets</button>
+    `:`<div class="alert as" style="font-size:12px"><i class="ti ti-check-circle"></i> All active staff are already included in generated salary sheets.</div>`}`;
+  }
+
+  return `<div class="modal-ov" onclick="if(event.target===this)closeModal()"><div class="modal"${(type==='recover_security'||type==='sync_missing_sheets')?' style="max-width:680px"':''}>${c}</div></div>`;
 }
 
 // ─── ACTIONS ──────────────────────────────────────────────────
@@ -4790,6 +4847,16 @@ async function setRecoveryCode(){
   toast('Master recovery code updated.','success');
 }
 
+// Offer to add a newly-added or earlier-join-dated staff member to already-generated active sheets.
+async function promptIncludeMissingSheets(st, prefixMsg){
+  const missing=monthsWithSheets().filter(m=>activeInMonth(st,m)&&!staffIssued(m,st.id));
+  if(!missing.length) return;
+  const msg=`${prefixMsg} (${missing.map(fmtMonthLabel).join(', ')}).\n\nInclude ${st.name} in those salary sheets so they appear in PDF archives and security totals?`;
+  if(!await confirmDialog(msg)) return;
+  missing.forEach(m=>{ if(!DB.salary_sheets[m]) DB.salary_sheets[m]={}; DB.salary_sheets[m][st.id]=true; });
+  await saveField('salary_sheets');R();
+}
+
 async function addStaff(){
   const id=(document.getElementById('m_id').value||'').trim();
   const name=(document.getElementById('m_name').value||'').trim();
@@ -4816,8 +4883,10 @@ async function addStaff(){
   if(!id||!name||!user||!pass){err.style.display='block';err.textContent='ID, Name, Username & Password required';return;}
   if(DB.staff_users.find(s=>s.id===id)){err.style.display='block';err.textContent='Staff ID exists';return;}
   if(getAllUsers().find(u=>u.username===user)){err.style.display='block';err.textContent='Username taken';return;}
-  DB.staff_users.push({id,username:user,password:pass,role:'staff',name,section,designation,salary,security,security_pct,security_paid,security_stop_month,security_docs,join_month,join_date,quota_mode,annual_quota,sick_quota,bank_name,account_title,account_no,increment_date:null,salary_history:[{from:join_month||'2000-01',salary}]});
+  const newStaff={id,username:user,password:pass,role:'staff',name,section,designation,salary,security,security_pct,security_paid,security_stop_month,security_docs,join_month,join_date,quota_mode,annual_quota,sick_quota,bank_name,account_title,account_no,increment_date:null,salary_history:[{from:join_month||'2000-01',salary}]};
+  DB.staff_users.push(newStaff);
   await saveField('staff_users');closeModal();
+  await promptIncludeMissingSheets(newStaff, 'Salary sheets already exist for active months');
 }
 
 async function editStaff(id){
@@ -4827,6 +4896,7 @@ async function editStaff(id){
   if(getAllUsers().find(u=>u.username===user&&u.id!==id)){toast('That username is already taken.','error');return;}
   const quota_mode=document.getElementById('m_quota_mode').value;
   const st=DB.staff_users[idx];
+  const prevJoinMonth=st.join_month||'';
   Object.assign(st,{
     name:(document.getElementById('m_name').value||'').trim(),
     username:user,
@@ -4871,6 +4941,9 @@ async function editStaff(id){
   st.salary=salaryForMonth(st, nowMonth);
 
   await saveField('staff_users');closeModal();
+  if(st.join_month && (!prevJoinMonth || st.join_month<prevJoinMonth)){
+    await promptIncludeMissingSheets(st, 'Updated join month covers existing salary sheets');
+  }
 }
 
 // Mark a staff member as having left — sets their last working month.
@@ -5641,6 +5714,22 @@ async function applySecurityRecovery(){
   if(mismatches.length) await saveField('staff_users');
   closeModal();
   toast(mismatches.length?'Past security history restored and released months locked!':'Released months locked successfully!','success');
+  R();
+}
+
+async function applyMissingSheetSync(){
+  const chks=[...document.querySelectorAll('.sync-ms-chk:checked')];
+  if(!chks.length){ toast('Select at least one entry to sync.','warn'); return; }
+  let count=0;
+  chks.forEach(el=>{
+    const [m, sid]=(el.value||'').split('|');
+    if(!m||!sid) return;
+    if(!DB.salary_sheets[m]) DB.salary_sheets[m]={};
+    if(!DB.salary_sheets[m][sid]){ DB.salary_sheets[m][sid]=true; count++; }
+  });
+  await saveField('salary_sheets');
+  closeModal();
+  toast('Synced '+count+' missing record'+(count===1?'':'s')+' to salary sheets.','success');
   R();
 }
 

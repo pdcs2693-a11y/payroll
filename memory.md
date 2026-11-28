@@ -40,6 +40,8 @@
   - Optional `'YYYY-MM'` month that stops monthly security deductions from that month onward without retroactively altering earlier months.
 - **Release Snapshots & History Recovery**:
   - Releasing a salary snapshots `{ issued: true, secDed, secPct, secCompleted, locked: true }` onto `DB.salary_sheets[m][sid]` (and `genSheet` preserves locked entries).
+  - `staffIssued(m, sid)` / `staffIssuedMonths(sid)` / `monthsWithSheets()` treat both `DB.salary_sheets` and `DB.staff_releases` as issued so late-entered staff whose salary was released still count in PDF archives, `Total Sec. Ded.`, and recovery.
+  - `findMissingSheetEntries()` / `openModal('sync_missing_sheets')` surfaces active staff added after sheet generation so they can be synced into existing sheets (and `addStaff` / `editStaff` prompts to include them automatically).
   - `analyzeSecurityRecovery()` / `openModal('recover_security')` compares unlocked released months against `DB.staff_releases[m][sid].amount` to restore and lock historical deductions and adjust cumulative `security_paid` overrides.
 - **Left Staff Security Exemption**:
   - Active payroll months (including the staff member's **last working month** `month <= st.left_month`) DO deduct security.
