@@ -69,7 +69,8 @@
 - **CSV Export**: `downloadStaffDetailsCSV()` exports both regular and temporary staff records.
 - **Stored Periods Table**: `pgDataArchive()` displays counts for Regular Salary records, Attendance, Temp Staff, and Signed Receipts per stored month.
 - **Staff Salary Visibility Control (`DB.settings.published_months`)**:
-  - Generated sheets (`genSheet`) remain hidden from staff portals until either released to that staff member (`staffReleased(m, sid)`) or explicitly published by Admin/Director via **Show salaries to staff** (`toggleSalaryVisibility`). Approvers (`pgAllSlips`), Director (`pgApproveRelease`), and Admins still see generated sheets normally.
+  - Months before November 2026 (`m < '2026-11'`) default to visible unless explicitly hidden (`false`); November 2026+ and newly generated sheets (`genSheet`) start hidden (`false`) from staff portals until either released to that staff member (`staffReleased(m, sid)`) or explicitly published (`true`) via **Show to staff** (`toggleSalaryVisibility`).
+  - Sidebar **Salary Visibility** page (`pgSalaryVisibility`) lists all generated months with per-month **Show to staff** / **Hide from staff** toggles and bulk actions. Approvers (`pgAllSlips`), Director (`pgApproveRelease`), and Admins still see generated sheets normally.
 
 ---
 

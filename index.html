@@ -1710,13 +1710,18 @@ function sidebarItems(){
     {s:'APPROVAL & RELEASE'},
     {id:'approve_release',i:'ti-shield-check',l:'Approve & Release'},
     {id:'pending_salaries',i:'ti-hourglass-low',l:'Pending Salaries'},
+    {id:'salary_visibility',i:'ti-eye',l:'Salary Visibility'},
     {id:'all_slips',i:'ti-checkbox',l:'Confirmation'},
   ];
   // ADMIN: sections limited by the account's granted privileges (super-admin sees all).
   if(r==='admin'){
     const items=[{s:'OVERVIEW'},{id:'dashboard',i:'ti-dashboard',l:'Dashboard'}];
     const grouped=['all_slips','data_archive']; // these appear under their own sections below
-    const secs=ADMIN_PRIVS.filter(p=>!grouped.includes(p.key)&&canView(p.key)).map(p=>({id:p.key,i:p.i,l:p.label}));
+    const secs=[];
+    ADMIN_PRIVS.filter(p=>!grouped.includes(p.key)&&canView(p.key)).forEach(p=>{
+      secs.push({id:p.key,i:p.i,l:p.label});
+      if(p.key==='salary_sheet') secs.push({id:'salary_visibility',i:'ti-eye',l:'Salary Visibility'});
+    });
     if(secs.length) items.push({s:'ADMINISTRATION'}, ...secs);
     items.push({s:'LEFT STAFF'},{id:'left_staff',i:'ti-logout',l:'Left Staff'});
     if(canView('all_slips')) items.push({s:'RELEASE'}, {id:'all_slips',i:'ti-checkbox',l:'Salary Release Confirmation'});
@@ -1731,7 +1736,11 @@ function sidebarItems(){
     const items=[{s:'MY PORTAL'},{id:'my_home',i:'ti-layout-dashboard',l:'My Dashboard'}];
     if(isApprover(u.id)) items.push({s:'APPROVAL'},{id:'all_slips',i:'ti-shield-check',l:'Salary Approval'},{id:'attendance_ack',i:'ti-clipboard-check',l:'Attendance Acknowledgment'});
     // Granted admin sections (per-section view/edit). Data Archive grouped separately below.
-    const secs=GRANTABLE_PRIVS.filter(p=>p.key!=='data_archive'&&canView(p.key)).map(p=>({id:p.key,i:p.i,l:p.label}));
+    const secs=[];
+    GRANTABLE_PRIVS.filter(p=>p.key!=='data_archive'&&canView(p.key)).forEach(p=>{
+      secs.push({id:p.key,i:p.i,l:p.label});
+      if(p.key==='salary_sheet') secs.push({id:'salary_visibility',i:'ti-eye',l:'Salary Visibility'});
+    });
     if(secs.length) items.push({s:'ADMIN ACCESS'}, ...secs);
     if(canView('data_archive')) items.push({s:'DATA'},{id:'data_archive',i:'ti-database-cog',l:'Data Archive'});
     return items;
@@ -1766,6 +1775,12 @@ function renderPage(){
     return pgAttendanceAck();
   }
   if(t==='salary_sheet')  return pgSalarySheet();
+  if(t==='salary_visibility'){
+    if(!(APP.user.role==='director'||(isAdminLike()&&canView('salary_sheet'))))
+      return `<div class="card"><div class="ct"><i class="ti ti-lock"></i> No Access</div>
+        <div class="alert aw"><i class="ti ti-alert-triangle"></i> You don't have permission to view this section.</div></div>`;
+    return pgSalaryVisibility();
+  }
   if(t==='custom_deds')   return pgCustomDeds();
   if(t==='custom_earnings') return pgCustomEarnings();
   if(t==='approvals')     return pgApprovals();
@@ -2542,6 +2557,49 @@ function adminDelegateCard(){
     ${pending.map(s=>row(s)).join('')}
     ${doneByAdmin.map(s=>row(s)).join('')}
     </tbody></table></div>
+  </div>`;
+}
+
+function pgSalaryVisibility(){
+  const isDir=APP.user.role==='director';
+  const ed=isDir||(isAdminLike()&&canEdit('salary_sheet'));
+  const months=monthsWithSheets().slice().reverse();
+  const hiddenCount=months.filter(m=>!isMonthPublished(m)).length;
+  const pubCount=months.length-hiddenCount;
+  return `<div class="card">
+    <div class="ct"><i class="ti ti-eye"></i> Salary Visibility (All Months)
+      <span class="badge ${hiddenCount?'by':'bg'}" style="margin-left:auto">${pubCount}/${months.length} visible</span>
+    </div>
+    <div class="alert ai" style="font-size:11px;margin-bottom:14px">
+      <i class="ti ti-info-circle"></i>
+      <span>Control which generated salary months staff can see on their portal. Newly generated months start <b>Hidden from staff</b> until you click <b>Show to staff</b> (already-released salaries remain visible to those staff members).</span>
+    </div>
+    ${ed&&months.length?`<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
+      ${hiddenCount>0?`<button class="btn bb bsm" onclick="toggleAllSalaryVisibility(true)"><i class="ti ti-eye"></i> Show all months to staff (${hiddenCount})</button>`:''}
+      ${pubCount>0?`<button class="btn bou bsm" onclick="toggleAllSalaryVisibility(false)"><i class="ti ti-eye-off"></i> Hide all unreleased months</button>`:''}
+    </div>`:''}
+    ${months.length?`<div style="overflow-x:auto"><table style="min-width:560px"><thead><tr>
+      <th>Month</th><th>Generated</th><th>Released</th><th>Staff Visibility</th>${ed?'<th>Action</th>':''}
+    </tr></thead><tbody>
+    ${months.map(m=>{
+      const staff=staffInMonth(m);
+      const genCount=staff.filter(s=>staffIssued(m,s.id)).length;
+      const relCount=staff.filter(s=>staffReleased(m,s.id)).length;
+      const isPub=isMonthPublished(m);
+      return `<tr>
+        <td style="white-space:nowrap;font-weight:600">${fmtMonthLabel(m)}</td>
+        <td>${genCount} staff</td>
+        <td>${relCount}/${staff.length} released</td>
+        <td><span class="badge ${isPub?'bg':'by'}"><i class="ti ti-${isPub?'eye':'eye-off'}"></i> ${isPub?'Visible to staff':'Hidden from staff'}</span></td>
+        ${ed?`<td style="white-space:nowrap">
+          ${isPub
+            ? `<button class="btn bou bsm" onclick="toggleSalaryVisibility('${m}',false)"><i class="ti ti-eye-off"></i> Hide from staff</button>`
+            : `<button class="btn bb bsm" onclick="toggleSalaryVisibility('${m}',true)"><i class="ti ti-eye"></i> Show to staff</button>`}
+          <button class="btn bou bsm" onclick="APP.month='${m}';saveMonth('${m}');setTab('salary_sheet')" title="Open this month's Salary Sheet"><i class="ti ti-calculator"></i> Sheet</button>
+        </td>`:''}
+      </tr>`;
+    }).join('')}
+    </tbody></table></div>`:'<p class="tm">No salary sheets have been generated yet.</p>'}
   </div>`;
 }
 
@@ -3500,7 +3558,14 @@ function pgPendingSalaries(){
   ${pendingSalariesCard(m)}`;
 }
 // Admin toggle: whether generated (unreleased) salaries for a month are visible to staff.
-function isMonthPublished(m){ return !!(((DB.settings||{}).published_months||{})[m]); }
+// Pre-Nov 2026 legacy months default to visible unless explicitly hidden (false);
+// Nov 2026 onward start hidden until explicitly shown (true).
+function isMonthPublished(m){
+  const pm=(DB.settings||{}).published_months||{};
+  if(pm[m]===true) return true;
+  if(pm[m]===false) return false;
+  return m < '2026-11';
+}
 // A staff member can see a month's salary only if it was issued AND either released to them
 // or explicitly published/shown to staff by the admin.
 function isMonthVisibleToStaff(m,sid){ return !!(staffIssued(m,sid) && (staffReleased(m,sid) || isMonthPublished(m))); }
@@ -5083,7 +5148,7 @@ async function deleteAttendance(m){
 }
 
 async function genSheet(m){
-  const exists=Object.keys(DB.salary_sheets[m]||{}).length>0;
+  const exists=sheetGenerated(m);
   const msg=exists
     ? 'Regenerate the salary sheet for '+fmtMonthLabel(m)+' from the latest attendance?'
     : 'Generate the salary sheet for '+fmtMonthLabel(m)+'?\n\nThis processes deductions (including security) for this month.';
@@ -5094,7 +5159,19 @@ async function genSheet(m){
     if(cur && typeof cur==='object' && cur.locked) return; // keep locked security snapshots intact
     DB.salary_sheets[m][s.id]=true;
   }); // skip anyone who left before this month
-  await saveField('salary_sheets');R();
+  // Newly generated sheets start hidden from staff until admin explicitly clicks Show.
+  let pubChanged=false;
+  if(!exists){
+    if(!DB.settings) DB.settings={};
+    if(!DB.settings.published_months) DB.settings.published_months={};
+    if(DB.settings.published_months[m]!==false){
+      DB.settings.published_months[m]=false;
+      pubChanged=true;
+    }
+  }
+  await saveField('salary_sheets');
+  if(pubChanged) await saveField('settings');
+  R();
 }
 async function toggleSalaryVisibility(m, show){
   const msg=show
@@ -5103,10 +5180,23 @@ async function toggleSalaryVisibility(m, show){
   if(!await confirmDialog(msg)) return;
   if(!DB.settings) DB.settings={};
   if(!DB.settings.published_months) DB.settings.published_months={};
-  if(show) DB.settings.published_months[m]=true;
-  else delete DB.settings.published_months[m];
+  DB.settings.published_months[m]=!!show;
   await saveField('settings');
   toast(show?(fmtMonthLabel(m)+' salaries are now visible to staff.'):(fmtMonthLabel(m)+' unreleased salaries are now hidden from staff.'), show?'success':'info');
+  R();
+}
+async function toggleAllSalaryVisibility(show){
+  const months=monthsWithSheets();
+  if(!months.length) return;
+  const msg=show
+    ? 'Show ALL '+months.length+' generated months to staff?'
+    : 'Hide ALL '+months.length+' months from staff?\n\nNote: salaries already individually released remain visible to those staff members.';
+  if(!await confirmDialog(msg)) return;
+  if(!DB.settings) DB.settings={};
+  if(!DB.settings.published_months) DB.settings.published_months={};
+  months.forEach(m=>{ DB.settings.published_months[m]=!!show; });
+  await saveField('settings');
+  toast(show?'All months are now visible to staff.':'All unreleased months are now hidden from staff.', show?'success':'info');
   R();
 }
 
@@ -5155,7 +5245,7 @@ async function deleteSheet(m){
   if(DB.approvals) delete DB.approvals[m];
   if(DB.release_by) delete DB.release_by[m];
   if(DB.release_delegations) delete DB.release_delegations[m];
-  const hadPub=!!(DB.settings && DB.settings.published_months && DB.settings.published_months[m]);
+  const hadPub=!!(DB.settings && DB.settings.published_months && DB.settings.published_months[m]!==undefined);
   if(hadPub) delete DB.settings.published_months[m];
   try{FDB.ref(FB_ROOT+'/receipt_sigs/'+m).remove();}catch(_){} // drop all signature images for the month
   await saveField('salary_sheets');await saveField('staff_releases');await saveField('receipts');
