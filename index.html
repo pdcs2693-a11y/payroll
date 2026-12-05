@@ -640,7 +640,8 @@ async function loadDB(){
       if(f==='settings'){
         cacheBranding();
         const sm=(DB.settings||{}).selected_month;
-        if(sm && sm!==APP.month){ APP.month=sm; }
+        const isPureStaff=APP.user && APP.user.role==='staff' && !isApprover(APP.user.id) && !hasAdminPrivs(APP.user);
+        if(sm && sm!==APP.month && !isPureStaff){ APP.month=sm; }
       } // keep the splash logo/name fresh for next load
       // Don't re-render while local saving, editing an input, or mid-signature,
       // so live sync doesn't wipe DOM, scroll position or canvas.
@@ -904,14 +905,15 @@ function unlockSheetSnapshot(m, sid){
 }
 
 // ─── SECURITY TOTAL ───────────────────────────────────────────
-// Sum of pre-portal security + security deducted across all GENERATED months.
-function calcTotalSecurityDeducted(staffId){
+// Sum of pre-portal security + security deducted across all GENERATED months
+// (or only staff-visible months when visibleOnly=true).
+function calcTotalSecurityDeducted(staffId, visibleOnly){
   const st=DB.staff_users.find(s=>s.id===staffId&&s.role==='staff');
   if(!st) return 0;
   const tl=calcSecurityTimeline(st);
   let total=st.security_paid||0;
-  staffIssuedMonths(staffId)
-    .forEach(m=>{ const r=tl.byMonth[m]; if(r && r.secDed) total+=r.secDed; });
+  const months=visibleOnly?staffVisibleMonths(staffId):staffIssuedMonths(staffId);
+  months.forEach(m=>{ const r=tl.byMonth[m]; if(r && r.secDed) total+=r.secDed; });
   const cap=st.salary||0;
   // Clamp tiny rounding overshoot (e.g. 1-2 Rs) when not exceeding via manual opening balance/locked rows.
   if(cap>0 && total>cap && total-cap<=2 && !tl.hasLocked && !(st.security_paid>cap)) total=cap;
@@ -919,7 +921,7 @@ function calcTotalSecurityDeducted(staffId){
 }
 
 // Unified security status summary for Staff Records and Staff Home cards.
-function getSecuritySummary(staffId, refMonth){
+function getSecuritySummary(staffId, refMonth, visibleOnly){
   const st=DB.staff_users.find(s=>s.id===staffId&&s.role==='staff');
   if(!st) return {secOn:false,secDocs:false,prepaid:false,target:0,deducted:0,remaining:0,pctDone:0,done:false,stoppedByMonth:false};
   const nowM=refMonth||new Date().toISOString().slice(0,7);
@@ -927,10 +929,12 @@ function getSecuritySummary(staffId, refMonth){
   const secDocs=!!st.security_docs;
   const prepaid=secOn && !(st.security_pct>0);
   const target=st.salary||0;
-  const deducted=calcTotalSecurityDeducted(staffId);
+  const deducted=calcTotalSecurityDeducted(staffId, visibleOnly);
   const tl=calcSecurityTimeline(st);
   const stoppedByMonth=!!(st.security_stop_month && nowM>=st.security_stop_month);
-  const completedEarlier=tl.completed;
+  const completedEarlier=visibleOnly
+    ? staffVisibleMonths(staffId).some(mm=>tl.byMonth[mm]&&tl.byMonth[mm].secCompleted)
+    : tl.completed;
   const done=(secOn && (prepaid || stoppedByMonth || completedEarlier || (target>0 && deducted>=target)))
     || (!secOn && deducted>0);
   const remaining=(done || prepaid)?0:Math.max(0, target-deducted);
@@ -1892,6 +1896,7 @@ function approverCard(){
 
 function miniSlipCard(){
   const u=APP.user,m=APP.month;
+  if(!isMonthVisibleToStaff(m,u.id)) return '';
   const released=(DB.releases[m]||{}).released;
   const sl=calcSlip(u.id,m);
   const signed=receiptDate(m,u.id);
@@ -2547,17 +2552,23 @@ function pgSalarySheet(){
   const isDir=APP.user.role==='director';
   const canGenerate=isDir||(isAdmin&&canEdit('salary_sheet'));
   const hasSheet=sheetGenerated(m);
+  const isPub=isMonthPublished(m);
   const mLabel=fmtMonthLabel(m);
   const temps=(DB.monthly_additions||{})[m]||[];
   const canAdd=isAdmin||isDir;
   return `${securityRecoveryBannerHTML()}${missingSheetBannerHTML(m)}${adminDelegateCard()}<div class="card">
     <div class="ct"><i class="ti ti-calculator"></i> Salary Sheet
+      ${hasSheet?`<span class="badge ${isPub?'bg':'by'}" style="margin-left:8px"><i class="ti ti-${isPub?'eye':'eye-off'}"></i> ${isPub?'Visible to staff':'Hidden from staff'}</span>`:''}
       ${monthPicker(m,{nav:true,style:'width:160px;margin-left:auto'})}
     </div>
     ${canGenerate?`<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">
       <button class="btn bgr bsm" onclick="genSheet('${m}')"><i class="ti ti-${hasSheet?'refresh':'file-plus'}"></i> ${hasSheet?'Regenerate from attendance':'Generate salary for '+mLabel}</button>
+      ${hasSheet?(isPub
+        ? `<button class="btn bou bsm" onclick="toggleSalaryVisibility('${m}',false)"><i class="ti ti-eye-off"></i> Hide from staff</button>`
+        : `<button class="btn bb bsm" onclick="toggleSalaryVisibility('${m}',true)"><i class="ti ti-eye"></i> Show salaries to staff</button>`):''}
       ${hasSheet?`<button class="btn brd bsm" onclick="deleteSheet('${m}')"><i class="ti ti-trash"></i> Undo / delete sheet</button>`:''}
     </div>`:''}
+    ${hasSheet&&!isPub?`<div class="alert ai" style="font-size:11px;margin-bottom:12px"><i class="ti ti-eye-off"></i> <b>Hidden from staff:</b> ${mLabel} salaries are generated for review/approvals, but staff cannot see them on their portal until you click <b>Show salaries to staff</b> (or the Director releases individual salaries).</div>`:''}
     ${!hasSheet?`<div class="alert ai"><i class="ti ti-info-circle"></i> No salary sheet generated for ${mLabel} yet.${canGenerate?' Click <b>Generate salary</b> above to create it.':''}</div>`:''}
     ${hasSheet?salaryTableHTML(staff,m):''}
   </div>
@@ -2811,6 +2822,7 @@ function pgApproveRelease(){
 
   return `${securityRecoveryBannerHTML()}${recentIncrementsCard()}<div class="card">
     <div class="ct"><i class="ti ti-shield-check"></i> Salary Approval &amp; Release
+      <span class="badge ${isMonthPublished(m)?'bg':'by'}" style="margin-left:8px"><i class="ti ti-${isMonthPublished(m)?'eye':'eye-off'}"></i> ${isMonthPublished(m)?'Visible to staff':'Hidden until released/shown'}</span>
       ${monthPicker(m,{nav:true,max:lastSheetMonth(),style:'width:160px;margin-left:auto'})}
     </div>
     <div class="ov-note"><i class="ti ti-crown" style="flex-shrink:0"></i> Each approver reviews their section. Releasing a person's salary individually overrides any pending approval for that person.</div>
@@ -2976,12 +2988,13 @@ function pgMyHome(){
   const u=APP.user, m=APP.month, year=m.slice(0,4);
   const st=DB.staff_users.find(s=>s.id===u.id)||u;
   const nowM=new Date().toISOString().slice(0,7);
-  const availMax=lastAvailableMonth(u.id); // latest month the admin has processed
-  const pickMax=availMax||nowM;            // cap the pickers here — nothing beyond exists
-  const slReady=salaryReady(u.id,m);       // is THIS month's salary generated or released?
+  const availMax=lastAvailableMonth(u.id); // latest month visible to staff
+  const pickMax=availMax||nowM;            // cap the pickers here — nothing beyond is visible
+  const ackMax=[pickMax,...Object.keys(DB.attendance_ack||{}).filter(mm=>(DB.attendance_ack[mm]||{})[u.id])].sort().pop()||pickMax;
+  const slReady=salaryReady(u.id,m);       // is THIS month's salary visible to this staff member?
+  const issuedRaw=staffIssued(m,u.id);     // generated by admin, even if still hidden from staff
 
-  // This month's salary — only exists once the admin has generated/released it
-  // (salary runs in arrears, so the current month isn't ready until processed).
+  // This month's salary — only visible to staff once admin publishes the month (or releases it).
   const sl=slReady?calcSlip(u.id,m):null;
   const released=staffReleased(m,u.id);
   // Never show more than the net as "released" — if the salary was revised down after
@@ -2990,9 +3003,9 @@ function pgMyHome(){
   const pend=sl?Math.max(0,sl.net-relAmt):0;
   const signed=released?receiptDate(m,u.id):null;
 
-  // Security deposit progress (uses unified helper so stop-month & locked history match Staff Records)
-  const asOfMonth=[nowM, lastSheetMonth()].filter(Boolean).sort().pop()||m;
-  const secSum=getSecuritySummary(u.id, asOfMonth);
+  // Security deposit progress (uses visibleOnly=true so unpublished months stay hidden from staff)
+  const asOfMonth=[nowM, availMax].filter(Boolean).sort().pop()||m;
+  const secSum=getSecuritySummary(u.id, asOfMonth, true);
   const secOn=secSum.secOn || secSum.deducted>0;
   const secDocs=secSum.secDocs;
   const prepaid=secSum.prepaid;
@@ -3008,9 +3021,9 @@ function pgMyHome(){
   const attEmpty=!Object.keys(att).length;
   const workingDays=att.days||daysInMonth(m);
 
-  // Year-to-date earnings (generated or released months)
+  // Year-to-date earnings (only months visible to this staff member)
   let yearNet=0,yearDed=0,yearSec=0,monthsProcessed=0;
-  staffIssuedMonths(u.id).filter(mm=>mm.startsWith(year+'-')).forEach(mm=>{
+  staffVisibleMonths(u.id).filter(mm=>mm.startsWith(year+'-')).forEach(mm=>{
     const s=calcSlip(u.id,mm); if(!s) return;
     yearNet+=s.net; yearDed+=s.deduction; yearSec+=s.secDed; monthsProcessed++;
   });
@@ -3034,7 +3047,7 @@ function pgMyHome(){
   </div>
 
   <div class="sg">
-    ${kpi('cash','#10b981', sl?'Rs'+sl.net.toLocaleString():'—', 'Net Salary — '+m, sl?(released?'Released':'Pending'):'Not generated', sl&&released?'#34d399':'#fb923c')}
+    ${kpi('cash','#10b981', sl?'Rs'+sl.net.toLocaleString():'—', 'Net Salary — '+m, sl?(released?'Released':'Pending'):(issuedRaw?'Hidden by admin':'Not generated'), sl&&released?'#34d399':'#fb923c')}
     ${kpi('shield-lock', (secDone||(secDocs&&!secOn))?'#34d399':'#60a5fa', secOn?(secDone?'Done':secPctDone+'%'):(secDocs?'Docs':'N/A'), 'Security Deposit', (()=>{const p=[];if(secOn)p.push(secDone?(secDocs?'Paid':'Fully paid'):'Rs'+secRemaining.toLocaleString()+' left');if(secDocs)p.push('Docs submitted');return p.length?p.join(' · '):'Not applicable';})(), (secDone||(secDocs&&!secOn))?'#34d399':'#fb923c')}
     ${kpi('calendar-check','#a78bfa', bal.annualLeft, 'Annual Leave Left', bal.annualUsed+' used / '+bal.annualMax)}
     ${kpi('coins','#fbbf24', 'Rs'+yearNet.toLocaleString(), 'Earned in '+year, monthsProcessed+' month'+(monthsProcessed===1?'':'s'), '#fbbf24', "openModal('year_breakdown','"+u.id+"|"+year+"')")}
@@ -3060,7 +3073,7 @@ function pgMyHome(){
           <button class="btn ${released&&!signed?'bgr':'bou'}" style="flex:1;padding:11px" onclick="openModal('view_slip','${u.id}|${m}')"><i class="ti ti-file-invoice"></i> ${released&&!signed?'View &amp; Sign Slip':'View Salary Slip'}</button>
           <button class="btn bou" style="padding:11px" title="Download PDF" onclick="downloadMySlip('${m}','${u.id}')"><i class="ti ti-download"></i> PDF</button>
         </div>
-      `:`<div class="alert aw" style="margin-bottom:0"><i class="ti ti-calendar-off"></i> Salary for ${fmtMonthLabel(m)} hasn't been generated yet — it'll appear here once the admin processes it.</div>`}
+      `:`<div class="alert aw" style="margin-bottom:0"><i class="ti ti-calendar-off"></i> ${issuedRaw?`Salary for ${fmtMonthLabel(m)} hasn't been published to staff yet — it'll appear once the admin makes it visible or releases it.`:`Salary for ${fmtMonthLabel(m)} hasn't been generated yet — it'll appear here once the admin processes it.`}</div>`}
     </div>
 
     <div class="card" style="margin-bottom:0">
@@ -3132,7 +3145,7 @@ function pgMyHome(){
 
     <div class="card" style="margin-bottom:0">
       <div class="ct"><i class="ti ti-calendar-stats"></i> Attendance — ${fmtMonthLabel(m)}
-        ${monthPicker(m,{nav:true,max:pickMax,style:'width:150px;margin-left:auto'})}
+        ${monthPicker(m,{nav:true,max:ackMax,style:'width:150px;margin-left:auto'})}
       </div>
       ${attEmpty?`<div class="alert ai" style="margin-bottom:0"><i class="ti ti-calendar-off"></i> ${slReady?'No attendance recorded for this month.':'Attendance for '+fmtMonthLabel(m)+' isn\'t available yet — this month hasn\'t been processed.'}</div>`:`
       <div class="quota-grid">
@@ -3166,8 +3179,9 @@ function pgMyHome(){
 
 function pgMySlip(){
   const u=APP.user,m=APP.month;
+  const visible=isMonthVisibleToStaff(m,u.id);
   const released=staffReleased(m,u.id);
-  const sl=calcSlip(u.id,m);
+  const sl=visible?calcSlip(u.id,m):null;
   // A receipt is only valid while the salary is released. If the Director undid
   // the release, purge any stale signature so it can never show as "signed".
   if(!released && (DB.receipts[m]||{})[u.id]!=null){
@@ -3180,10 +3194,11 @@ function pgMySlip(){
     <div class="ct"><i class="ti ti-file-invoice"></i> My Salary Slip
       ${monthPicker(m,{nav:true,max:lastAvailableMonth(u.id)||new Date().toISOString().slice(0,7),style:'width:160px;margin-left:auto'})}
     </div>
-    ${!released?'<div class="alert aw"><i class="ti ti-clock"></i> Not yet released.</div>':''}
-    ${sl&&released?slipHTML(sl,signed,m,u.id,true):''}
-    ${sl&&released&&staffIssued(m,u.id)?`<button class="btn bou" style="width:100%;margin-top:12px;padding:10px" onclick="downloadMySlip('${m}','${u.id}')"><i class="ti ti-download"></i> Download PDF</button>`:''}
-    ${!sl?'<div class="alert aw"><i class="ti ti-info-circle"></i> No salary record found.</div>':''}
+    ${!visible?'<div class="alert aw"><i class="ti ti-eye-off"></i> Salary for '+fmtMonthLabel(m)+' is not visible yet — wait for admin to publish or release it.</div>':
+      (!released?'<div class="alert aw"><i class="ti ti-clock"></i> Not yet released.</div>':'')}
+    ${visible&&sl&&released?slipHTML(sl,signed,m,u.id,true):''}
+    ${visible&&sl&&released&&staffIssued(m,u.id)?`<button class="btn bou" style="width:100%;margin-top:12px;padding:10px" onclick="downloadMySlip('${m}','${u.id}')"><i class="ti ti-download"></i> Download PDF</button>`:''}
+    ${visible&&!sl?'<div class="alert aw"><i class="ti ti-info-circle"></i> No salary record found.</div>':''}
   </div>`;
 }
 
@@ -3484,16 +3499,15 @@ function pgPendingSalaries(){
   </div>
   ${pendingSalariesCard(m)}`;
 }
-// Latest month in this staff member's SALARY record — a generated sheet or a release.
-// Everything the staff sees (salary AND attendance) is keyed off this, so the dashboard
-// follows the admin's salary record: if the last salary is May, May is shown and nothing
-// later. Attendance alone never makes a month "available" (it must not show a future
-// month just because stray attendance exists).
+// Admin toggle: whether generated (unreleased) salaries for a month are visible to staff.
+function isMonthPublished(m){ return !!(((DB.settings||{}).published_months||{})[m]); }
+// A staff member can see a month's salary only if it was issued AND either released to them
+// or explicitly published/shown to staff by the admin.
+function isMonthVisibleToStaff(m,sid){ return !!(staffIssued(m,sid) && (staffReleased(m,sid) || isMonthPublished(m))); }
+function staffVisibleMonths(sid){ return staffIssuedMonths(sid).filter(m=>isMonthVisibleToStaff(m,sid)); }
+// Latest month visible to this staff member (published or released).
 function lastAvailableMonth(sid){
-  const set=new Set();
-  Object.keys(DB.salary_sheets||{}).forEach(m=>{ if((DB.salary_sheets[m]||{})[sid]) set.add(m); });
-  Object.keys(DB.staff_releases||{}).forEach(m=>{ if((DB.staff_releases[m]||{})[sid]!=null) set.add(m); });
-  const ms=[...set].sort();
+  const ms=staffVisibleMonths(sid);
   return ms.length?ms[ms.length-1]:null;
 }
 // On staff login, land on their latest available month (so nothing phantom shows).
@@ -3514,8 +3528,8 @@ function monthsWithSheets(){
 function staffIssuedMonths(sid){ return monthsWithSheets().filter(m=>staffIssued(m,sid)); }
 // Has the admin generated a salary sheet (or released salaries) for this month?
 function sheetGenerated(m){ return Object.keys(DB.salary_sheets[m]||{}).length>0 || Object.keys(DB.staff_releases[m]||{}).length>0; }
-// Is a staff member's salary ready for a month (sheet generated OR salary released)?
-function salaryReady(sid, m){ return staffIssued(m, sid); }
+// Is a staff member's salary visible/ready on their own portal?
+function salaryReady(sid, m){ return isMonthVisibleToStaff(m, sid); }
 // Latest month with a generated salary sheet — caps the director's salary pages so
 // they can't open/approve/release a month the admin hasn't processed yet.
 function lastSheetMonth(){ const ms=monthsWithSheets(); return ms.length?ms[ms.length-1]:new Date().toISOString().slice(0,7); }
@@ -3724,7 +3738,11 @@ async function generateArchive(){
 // Staff: download a single month's salary slip as a print-ready PDF (reuses the
 // archive print pipeline for one staff member / one month).
 function downloadMySlip(m,sid){
-  if(!staffIssued(m,sid) && !((DB.monthly_additions||{})[m]||[]).some(t=>t.id===sid)){ toast('The salary record for '+fmtMonthLabel(m)+' is not available.','warn'); return; }
+  const isTemp=((DB.monthly_additions||{})[m]||[]).some(t=>t.id===sid);
+  if(!staffIssued(m,sid) && !isTemp){ toast('The salary record for '+fmtMonthLabel(m)+' is not available.','warn'); return; }
+  if(APP.user && APP.user.role==='staff' && APP.user.id===sid && !isTemp && !isMonthVisibleToStaff(m,sid)){
+    toast('The salary record for '+fmtMonthLabel(m)+' is not visible to staff yet.','warn'); return;
+  }
   const st=DB.staff_users.find(x=>x.id===sid)||(DB.monthly_additions||{})[m]?.find?.(x=>x.id===sid)||{};
   buildAndOpenArchive('Salary Slip — '+(st.name||'')+' ('+fmtMonthLabel(m)+')',[m],[sid]);
 }
@@ -4477,20 +4495,23 @@ function renderModal(){
   // Staff: view their own salary slip in a modal (and sign it if released).
   if(type==='view_slip'){
     const [uid,mm]=(data||'').split('|');
-    const sl=calcSlip(uid,mm);
+    const hiddenToStaff=APP.user && APP.user.role==='staff' && APP.user.id===uid && !isMonthVisibleToStaff(mm,uid);
+    const sl=hiddenToStaff?null:calcSlip(uid,mm);
     const released=staffReleased(mm,uid);
     const signed=released?receiptDate(mm,uid):null;
     c=`<div class="mt"><span style="display:flex;align-items:center;gap:8px"><i class="ti ti-file-invoice" style="color:#60a5fa"></i> Salary Slip — ${mm}</span> <button class="xbtn" onclick="closeModal()">×</button></div>
-    ${!released?`<div class="alert aw" style="font-size:12px"><i class="ti ti-clock"></i> This salary hasn't been released yet — you can review the breakdown, but signing opens once it's released.</div>`:''}
-    ${sl?slipHTML(sl,signed,mm,uid,released):'<div class="alert aw" style="font-size:12px"><i class="ti ti-info-circle"></i> No salary record for this month.</div>'}
-    ${sl&&staffIssued(mm,uid)?`<button class="btn bou" style="width:100%;margin-top:12px;padding:10px" onclick="downloadMySlip('${mm}','${uid}')"><i class="ti ti-download"></i> Download PDF</button>`:''}`;
+    ${hiddenToStaff
+      ? `<div class="alert aw" style="font-size:12px"><i class="ti ti-eye-off"></i> Salary for ${fmtMonthLabel(mm)} hasn't been published to staff yet — it will be visible once the admin shows or releases it.</div>`
+      : `${!released?`<div class="alert aw" style="font-size:12px"><i class="ti ti-clock"></i> This salary hasn't been released yet — you can review the breakdown, but signing opens once it's released.</div>`:''}
+         ${sl?slipHTML(sl,signed,mm,uid,released):'<div class="alert aw" style="font-size:12px"><i class="ti ti-info-circle"></i> No salary record for this month.</div>'}
+         ${sl&&staffIssued(mm,uid)?`<button class="btn bou" style="width:100%;margin-top:12px;padding:10px" onclick="downloadMySlip('${mm}','${uid}')"><i class="ti ti-download"></i> Download PDF</button>`:''}`}`;
   }
 
   // Staff: month-wise earnings & deductions for a year, each with a slip shortcut.
   if(type==='year_breakdown'){
     const [sid,yr]=(data||'').split('|');
     const st=DB.staff_users.find(x=>x.id===sid)||{};
-    const months=staffIssuedMonths(sid).filter(mm=>mm.startsWith(yr+'-'));
+    const months=(APP.user&&APP.user.role==='staff'&&APP.user.id===sid?staffVisibleMonths(sid):staffIssuedMonths(sid)).filter(mm=>mm.startsWith(yr+'-'));
     let tN=0,tD=0,tS=0;
     const rows=months.map(mm=>{
       const s=calcSlip(sid,mm); if(!s) return '';
@@ -5075,6 +5096,19 @@ async function genSheet(m){
   }); // skip anyone who left before this month
   await saveField('salary_sheets');R();
 }
+async function toggleSalaryVisibility(m, show){
+  const msg=show
+    ? 'Show '+fmtMonthLabel(m)+' salaries to staff?\n\nStaff will be able to see their generated salary, deductions, and slip for '+fmtMonthLabel(m)+' on their portal.'
+    : 'Hide '+fmtMonthLabel(m)+' salaries from staff?\n\nStaff whose salary has not been released yet will no longer see '+fmtMonthLabel(m)+' on their portal.';
+  if(!await confirmDialog(msg)) return;
+  if(!DB.settings) DB.settings={};
+  if(!DB.settings.published_months) DB.settings.published_months={};
+  if(show) DB.settings.published_months[m]=true;
+  else delete DB.settings.published_months[m];
+  await saveField('settings');
+  toast(show?(fmtMonthLabel(m)+' salaries are now visible to staff.'):(fmtMonthLabel(m)+' unreleased salaries are now hidden from staff.'), show?'success':'info');
+  R();
+}
 
 // ─── ONE-TIME / TEMPORARY STAFF ────────────────────────────────
 function addTempStaff(m){
@@ -5121,9 +5155,12 @@ async function deleteSheet(m){
   if(DB.approvals) delete DB.approvals[m];
   if(DB.release_by) delete DB.release_by[m];
   if(DB.release_delegations) delete DB.release_delegations[m];
+  const hadPub=!!(DB.settings && DB.settings.published_months && DB.settings.published_months[m]);
+  if(hadPub) delete DB.settings.published_months[m];
   try{FDB.ref(FB_ROOT+'/receipt_sigs/'+m).remove();}catch(_){} // drop all signature images for the month
   await saveField('salary_sheets');await saveField('staff_releases');await saveField('receipts');
   await saveField('staff_approvals');await saveField('approvals');await saveField('release_by');await saveField('release_delegations');
+  if(hadPub) await saveField('settings');
   R();
 }
 

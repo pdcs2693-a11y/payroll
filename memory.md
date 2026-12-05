@@ -68,6 +68,8 @@
 - **Archive Export**: `generateArchive()`, `buildAndOpenArchive()`, and `openArchiveWindow()` render both regular staff blocks (`archiveStaffBlock`) and temporary staff blocks (`archiveTempStaffBlock`) in monthly, yearly, individual, and complete history PDF exports.
 - **CSV Export**: `downloadStaffDetailsCSV()` exports both regular and temporary staff records.
 - **Stored Periods Table**: `pgDataArchive()` displays counts for Regular Salary records, Attendance, Temp Staff, and Signed Receipts per stored month.
+- **Staff Salary Visibility Control (`DB.settings.published_months`)**:
+  - Generated sheets (`genSheet`) remain hidden from staff portals until either released to that staff member (`staffReleased(m, sid)`) or explicitly published by Admin/Director via **Show salaries to staff** (`toggleSalaryVisibility`). Approvers (`pgAllSlips`), Director (`pgApproveRelease`), and Admins still see generated sheets normally.
 
 ---
 
